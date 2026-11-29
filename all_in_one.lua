@@ -2395,12 +2395,13 @@ modules.games[10774906753] = function(ctx)
 
     local state = {
         KillAura = false, AutoPunch = false, AutoHit = false, AutoAbility = false,
+        AutoGrenade = false, AutoAirstrike = false, AutoBarricade = false,
         AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false,
-        AutoUpgrade = false, AutoBarricade = false, AutoGear = false, AutoRetry = false,
+        AutoUpgrade = false, AutoRetry = false,
     }
     local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.45, ShopDelay = 1.5 }
     local avoidOpts = { FarmMode = "Off", FarmRange = 2000, Standoff = 16, HoverHeight = 14, OrbitSpeed = 3.2, AutoDodge = false }
-    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0 }
+    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0 }
 
     MainTab:CreateSection("Combat")
     MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target Hit + Punch)", CurrentValue = false, Callback = function(v) state.KillAura = v end })
@@ -2410,6 +2411,11 @@ modules.games[10774906753] = function(ctx)
     MainTab:CreateSlider({ Name = "Attack Range", Range = { 10, 120 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
 
     S.attachAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
+
+    MainTab:CreateSection("Smart Auto Utilities")
+    MainTab:CreateToggle({ Name = "Auto Grenade (Smart Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoGrenade = v end })
+    MainTab:CreateToggle({ Name = "Auto Airstrike (Smart Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoAirstrike = v end })
+    MainTab:CreateToggle({ Name = "Smart Auto Barricade (Block Nearest)", CurrentValue = false, Callback = function(v) state.AutoBarricade = v end })
 
     MainTab:CreateSection("Waves, Shop & Auto-Replay")
     MainTab:CreateToggle({
@@ -2423,8 +2429,6 @@ modules.games[10774906753] = function(ctx)
     MainTab:CreateToggle({ Name = "Auto Buy Health", CurrentValue = false, Callback = function(v) state.AutoBuyHealth = v end })
     MainTab:CreateToggle({ Name = "Auto Buy Tier / TierUp", CurrentValue = false, Callback = function(v) state.AutoBuyTier = v end })
     MainTab:CreateToggle({ Name = "Auto Upgrade", CurrentValue = false, Callback = function(v) state.AutoUpgrade = v end })
-    MainTab:CreateToggle({ Name = "Auto Barricade", CurrentValue = false, Callback = function(v) state.AutoBarricade = v end })
-    MainTab:CreateToggle({ Name = "Auto Use Gear", CurrentValue = false, Callback = function(v) state.AutoGear = v end })
     MainTab:CreateToggle({ Name = "Auto Retry on GameOver/Results", CurrentValue = false, Callback = function(v) state.AutoRetry = v end })
 
     PlayerTab:CreateSection("Visuals")
@@ -2438,7 +2442,7 @@ modules.games[10774906753] = function(ctx)
                 pcall(function()
                     local root = S.getCharacterRoot(LocalPlayer)
                     if not root then return end
-                    local firedSwing = false
+                    local firedPunch = false
                     for _, z in ipairs(folder:GetChildren()) do
                         if S.isEntityAlive(z) then
                             local part = S.getEntityPart(z)
@@ -2446,11 +2450,11 @@ modules.games[10774906753] = function(ctx)
                                 local delta = part.Position - root.Position
                                 local flat = Vector3.new(delta.X, 0, delta.Z)
                                 local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
-                                if not firedSwing and SwingRemote then
-                                    firedSwing = true
-                                    SwingRemote:FireServer(dir)
+                                if not firedPunch then
+                                    firedPunch = true
+                                    if SwingRemote then SwingRemote:FireServer(dir) end
+                                    if PunchRemote then PunchRemote:FireServer() end
                                 end
-                                if PunchRemote then PunchRemote:FireServer(dir) end
                                 if HitRemote then HitRemote:FireServer(z) end
                             end
                         end
@@ -2459,9 +2463,9 @@ modules.games[10774906753] = function(ctx)
                 task.wait(config.AttackDelay)
             elseif (state.AutoPunch or state.AutoHit) and folder then
                 pcall(function()
-                    local ent, _, dir = S.getNearestEntity(LocalPlayer, folder, config.AttackRange)
-                    if ent and dir then
-                        if state.AutoPunch and PunchRemote then PunchRemote:FireServer(dir) end
+                    local ent = S.getNearestEntity(LocalPlayer, folder, config.AttackRange)
+                    if ent then
+                        if state.AutoPunch and PunchRemote then PunchRemote:FireServer() end
                         if state.AutoHit and HitRemote then HitRemote:FireServer(ent) end
                     end
                 end)
@@ -2475,12 +2479,38 @@ modules.games[10774906753] = function(ctx)
     task.spawn(function()
         while not ctx.isUnloaded() do
             local folder = workspace:FindFirstChild("Zombies") or ZombiesFolder
-            if state.AutoAbility and folder then
+            local now = os.clock()
+            if folder and (state.AutoAbility or state.AutoGrenade or state.AutoAirstrike or state.AutoBarricade) then
                 pcall(function()
-                    local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, folder, config.AttackRange)
-                    if dir and pos then
-                        if AbilityCastRemote then AbilityCastRemote:FireServer(dir, pos) end
-                        if AbilityRemote then AbilityRemote:FireServer(dir, pos) end
+                    if state.AutoAbility and AbilityRemote then
+                        local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, folder, config.AttackRange)
+                        if dir and pos then
+                            if AbilityCastRemote then AbilityCastRemote:FireServer(dir, pos) end
+                            AbilityRemote:FireServer(dir, pos)
+                        end
+                    end
+                    if state.AutoGrenade and GearRemote and (now - runtime.lastGrenade) >= 1.5 then
+                        local _, _, _, pos = S.getBestClusterTarget(LocalPlayer, folder, 120)
+                        if pos then
+                            runtime.lastGrenade = now
+                            GearRemote:FireServer("Grenade", pos)
+                        end
+                    end
+                    if state.AutoAirstrike and GearRemote and (now - runtime.lastAirstrike) >= 2.5 then
+                        local _, _, _, pos = S.getBestClusterTarget(LocalPlayer, folder, 160)
+                        if pos then
+                            runtime.lastAirstrike = now
+                            GearRemote:FireServer("Airstrike", pos)
+                        end
+                    end
+                    if state.AutoBarricade and BarricadeRemote and (now - runtime.lastBarricade) >= 4.0 then
+                        local root = S.getCharacterRoot(LocalPlayer)
+                        local _, _, dir, pos, dist = S.getNearestEntity(LocalPlayer, folder, 28)
+                        if root and dir and pos and dist then
+                            runtime.lastBarricade = now
+                            local placePos = root.Position + dir * math.min(dist * 0.5, 7)
+                            BarricadeRemote:FireServer(Vector3.new(placePos.X, root.Position.Y - 1.5, placePos.Z))
+                        end
                     end
                 end)
             end
@@ -2497,8 +2527,6 @@ modules.games[10774906753] = function(ctx)
                 if TierUpRemote then pcall(function() TierUpRemote:FireServer() end) end
             end
             if state.AutoUpgrade and UpgradeRemote then pcall(function() UpgradeRemote:FireServer() end) end
-            if state.AutoBarricade and BarricadeRemote then pcall(function() BarricadeRemote:FireServer() end) end
-            if state.AutoGear and GearRemote then pcall(function() GearRemote:FireServer() end) end
             if state.AutoRetry and ResultChoiceRemote then pcall(function() ResultChoiceRemote:FireServer("Retry") end) end
             task.wait(config.ShopDelay)
         end
