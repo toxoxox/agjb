@@ -2183,6 +2183,267 @@ function modules.shared.createOverlay(runService, localPlayer, getFolderFn, isUn
     return conn, clearDrawings
 end
 
+modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
+    local Lighting = game:GetService("Lighting")
+    local RunService = game:GetService("RunService")
+    local Stats = game:GetService("Stats")
+    local SoundService = game:GetService("SoundService")
+    local Players = game:GetService("Players")
+
+    local PerfTab = Window:CreateTab("Performance", 4483362458)
+
+    -- Original-value stores so every optimization is fully reversible
+    local orig = {
+        quality = nil, shadows = nil, fogEnd = nil,
+        effects = setmetatable({}, { __mode = "k" }),   -- particles/trails/beams/lights
+        parts = setmetatable({}, { __mode = "k" }),     -- material/reflectance/castshadow
+        decals = setmetatable({}, { __mode = "k" }),    -- decal/texture transparency
+        sounds = setmetatable({}, { __mode = "k" }),    -- sound volume
+        post = setmetatable({}, { __mode = "k" }),      -- post-processing effects
+    }
+    local flags = { LowGfx = false, NoShadows = false, NoEffects = false, FlatMaterials = false, HideDecals = false, NoPost = false, Mute = false, AutoApply = true }
+    local renderOff = false
+
+    local EFFECT_CLASSES = {
+        ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true,
+        PointLight = true, SpotLight = true, SurfaceLight = true,
+    }
+    local POST_CLASSES = { BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true, DepthOfFieldEffect = true, SunRaysEffect = true }
+
+    local function applyTo(inst)
+        local cn = inst.ClassName
+        if flags.NoEffects and EFFECT_CLASSES[cn] then
+            if orig.effects[inst] == nil then orig.effects[inst] = inst.Enabled end
+            inst.Enabled = false
+        elseif flags.FlatMaterials and inst:IsA("BasePart") then
+            if not orig.parts[inst] then
+                orig.parts[inst] = { inst.Material, inst.Reflectance, inst.CastShadow }
+            end
+            inst.Material = Enum.Material.SmoothPlastic
+            inst.Reflectance = 0
+            inst.CastShadow = false
+        elseif flags.HideDecals and (cn == "Decal" or cn == "Texture") then
+            if orig.decals[inst] == nil then orig.decals[inst] = inst.Transparency end
+            inst.Transparency = 1
+        elseif flags.Mute and cn == "Sound" then
+            if orig.sounds[inst] == nil then orig.sounds[inst] = inst.Volume end
+            inst.Volume = 0
+        elseif flags.NoPost and POST_CLASSES[cn] then
+            if orig.post[inst] == nil then orig.post[inst] = inst.Enabled end
+            inst.Enabled = false
+        end
+    end
+
+    local function sweep(rootsList)
+        task.spawn(function()
+            local n = 0
+            for _, root in ipairs(rootsList) do
+                for _, d in ipairs(root:GetDescendants()) do
+                    if isUnloaded() then return end
+                    pcall(applyTo, d)
+                    n += 1
+                    if n % 400 == 0 then task.wait() end
+                end
+            end
+        end)
+    end
+
+    local function worldRoots()
+        return { workspace, Lighting, SoundService }
+    end
+
+    local function restore(store, setter)
+        for inst, v in pairs(store) do
+            pcall(function() if inst.Parent then setter(inst, v) end end)
+            store[inst] = nil
+        end
+    end
+
+    local descConns = {}
+    local function ensureWatchers()
+        if descConns.w then return end
+        local function watch(root)
+            return root.DescendantAdded:Connect(function(d)
+                if flags.AutoApply and not isUnloaded() then pcall(applyTo, d) end
+            end)
+        end
+        descConns.w = watch(workspace)
+        descConns.l = watch(Lighting)
+        descConns.s = watch(SoundService)
+    end
+    ensureWatchers()
+
+    -- Live stats
+    PerfTab:CreateSection("Live Stats")
+    local statsPara = PerfTab:CreateParagraph({ Title = "Performance", Content = "Measuring..." })
+    local frames, lastT = 0, os.clock()
+    local fpsConn = RunService.RenderStepped:Connect(function() frames += 1 end)
+    task.spawn(function()
+        while not isUnloaded() do
+            task.wait(1)
+            local now = os.clock()
+            local fps = math.floor(frames / math.max(now - lastT, 0.001) + 0.5)
+            frames, lastT = 0, now
+            local ping = "n/a"
+            pcall(function() ping = string.format("%d ms", math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())) end)
+            local mem = "n/a"
+            pcall(function() mem = string.format("%d MB", math.floor(Stats:GetTotalMemoryUsageMb())) end)
+            local insts = 0
+            pcall(function() insts = #workspace:GetDescendants() end)
+            pcall(function()
+                statsPara:Set({ Title = "Performance", Content = string.format("FPS: %d | Ping: %s | Memory: %s | Workspace Instances: %d", fps, ping, mem, insts) })
+            end)
+        end
+    end)
+
+    -- Frame rate
+    PerfTab:CreateSection("Frame Rate")
+    PerfTab:CreateSlider({
+        Name = "FPS Cap", Range = { 15, 240 }, Increment = 5, CurrentValue = 60, Flag = "PerfFpsCap",
+        Callback = function(v) if type(setfpscap) == "function" then pcall(setfpscap, v) end end,
+    })
+    PerfTab:CreateToggle({
+        Name = "Unlimited FPS (Cap Off)", CurrentValue = false, Flag = "PerfUnlimitedFps",
+        Callback = function(v) if type(setfpscap) == "function" then pcall(setfpscap, v and 0 or 60) end end,
+    })
+
+    -- Graphics
+    PerfTab:CreateSection("Graphics")
+    local toggles = {}
+    toggles.LowGfx = PerfTab:CreateToggle({
+        Name = "Lowest Graphics Quality", CurrentValue = false, Flag = "PerfLowGfx",
+        Callback = function(v)
+            flags.LowGfx = v
+            pcall(function()
+                local r = settings().Rendering
+                if v then
+                    if orig.quality == nil then orig.quality = r.QualityLevel end
+                    r.QualityLevel = Enum.QualityLevel.Level01
+                elseif orig.quality ~= nil then
+                    r.QualityLevel = orig.quality
+                    orig.quality = nil
+                end
+            end)
+        end,
+    })
+    toggles.NoShadows = PerfTab:CreateToggle({
+        Name = "Disable Shadows", CurrentValue = false, Flag = "PerfNoShadows",
+        Callback = function(v)
+            flags.NoShadows = v
+            pcall(function()
+                if v then
+                    if orig.shadows == nil then orig.shadows = Lighting.GlobalShadows end
+                    Lighting.GlobalShadows = false
+                elseif orig.shadows ~= nil then
+                    Lighting.GlobalShadows = orig.shadows
+                    orig.shadows = nil
+                end
+            end)
+        end,
+    })
+    toggles.NoPost = PerfTab:CreateToggle({
+        Name = "Disable Post-Processing (Bloom/Blur/DoF/SunRays)", CurrentValue = false, Flag = "PerfNoPost",
+        Callback = function(v)
+            flags.NoPost = v
+            if v then sweep({ Lighting, workspace.CurrentCamera or workspace })
+            else restore(orig.post, function(i, val) i.Enabled = val end) end
+        end,
+    })
+    toggles.NoEffects = PerfTab:CreateToggle({
+        Name = "Disable Particles / Trails / Beams / Lights", CurrentValue = false, Flag = "PerfNoEffects",
+        Callback = function(v)
+            flags.NoEffects = v
+            if v then sweep(worldRoots())
+            else restore(orig.effects, function(i, val) i.Enabled = val end) end
+        end,
+    })
+    toggles.FlatMaterials = PerfTab:CreateToggle({
+        Name = "Flat Materials (SmoothPlastic, No Reflections)", CurrentValue = false, Flag = "PerfFlat",
+        Callback = function(v)
+            flags.FlatMaterials = v
+            if v then sweep({ workspace })
+            else restore(orig.parts, function(i, val) i.Material, i.Reflectance, i.CastShadow = val[1], val[2], val[3] end) end
+        end,
+    })
+    toggles.HideDecals = PerfTab:CreateToggle({
+        Name = "Hide Decals & Textures", CurrentValue = false, Flag = "PerfDecals",
+        Callback = function(v)
+            flags.HideDecals = v
+            if v then sweep({ workspace })
+            else restore(orig.decals, function(i, val) i.Transparency = val end) end
+        end,
+    })
+    PerfTab:CreateToggle({
+        Name = "Apply To Newly Spawned Objects", CurrentValue = true, Flag = "PerfAutoApply",
+        Callback = function(v) flags.AutoApply = v end,
+    })
+
+    -- Audio
+    PerfTab:CreateSection("Audio")
+    toggles.Mute = PerfTab:CreateToggle({
+        Name = "Mute All Game Sounds", CurrentValue = false, Flag = "PerfMute",
+        Callback = function(v)
+            flags.Mute = v
+            if v then sweep({ workspace, SoundService, game:GetService("ReplicatedStorage") })
+            else restore(orig.sounds, function(i, val) i.Volume = val end) end
+        end,
+    })
+
+    -- AFK / Low-power
+    PerfTab:CreateSection("AFK / Low Power")
+    local blackout
+    PerfTab:CreateToggle({
+        Name = "Disable 3D Rendering (AFK Farm Mode)", CurrentValue = false, Flag = "PerfNo3D",
+        Callback = function(v)
+            renderOff = v
+            pcall(function() RunService:Set3dRenderingEnabled(not v) end)
+        end,
+    })
+
+    -- Presets & maintenance
+    PerfTab:CreateSection("Presets & Maintenance")
+    PerfTab:CreateButton({
+        Name = "Preset: Max Performance (All Optimizations)",
+        Callback = function()
+            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "FlatMaterials", "HideDecals" }) do
+                pcall(function() toggles[key]:Set(true) end)
+            end
+            Rayfield:Notify({ Title = "Performance", Content = "Max Performance preset applied.", Duration = 3 })
+        end,
+    })
+    PerfTab:CreateButton({
+        Name = "Preset: Restore Everything",
+        Callback = function()
+            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "FlatMaterials", "HideDecals", "Mute" }) do
+                pcall(function() toggles[key]:Set(false) end)
+            end
+            Rayfield:Notify({ Title = "Performance", Content = "All visual settings restored.", Duration = 3 })
+        end,
+    })
+    PerfTab:CreateButton({
+        Name = "Free Memory (Garbage Collect)",
+        Callback = function()
+            pcall(collectgarbage, "collect")
+            Rayfield:Notify({ Title = "Performance", Content = "Garbage collection complete.", Duration = 2 })
+        end,
+    })
+
+    table.insert(cleanups, function()
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
+        for _, c in pairs(descConns) do pcall(function() c:Disconnect() end) end
+        pcall(function() fpsConn:Disconnect() end)
+        pcall(function()
+            if orig.quality ~= nil then settings().Rendering.QualityLevel = orig.quality end
+            if orig.shadows ~= nil then Lighting.GlobalShadows = orig.shadows end
+        end)
+        restore(orig.post, function(i, val) i.Enabled = val end)
+        restore(orig.effects, function(i, val) i.Enabled = val end)
+        restore(orig.parts, function(i, val) i.Material, i.Reflectance, i.CastShadow = val[1], val[2], val[3] end)
+        restore(orig.decals, function(i, val) i.Transparency = val end)
+        restore(orig.sounds, function(i, val) i.Volume = val end)
+    end)
+end
+
 modules.games[10761799890] = function(ctx)
     local MainTab = ctx.MainTab
     local PlayerTab = ctx.PlayerTab
@@ -2950,6 +3211,8 @@ do
         HomeTab:CreateButton({ Name = "Launch Universal Recon Kit", Callback = function() task.spawn(modules.universal_recon) end })
         HomeTab:CreateButton({ Name = "Unload Hub", Callback = unload })
     end
+
+    pcall(modules.performance, Window, Rayfield, cleanups, function() return unloaded end)
 
     local ToolsTab = Window:CreateTab("Tools & Recon", 4483362458)
     ToolsTab:CreateSection("Auto-Execute (No Duplicate Guard)")
