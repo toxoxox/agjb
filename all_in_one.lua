@@ -2461,23 +2461,39 @@ modules.games[10774906753] = function(ctx)
     local state = {
         KillAura = false, AutoPunch = false, AutoHit = false, AutoAbility = false,
         SmartUtilities = false,
+        AbilitySlots = { true, true, true },
         AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false, AutoUpgrade = false,
         PostMatchAction = "None",
         AutoJoinLobby = false, JoinMethod = "Both", LobbyDifficulty = "Normal", AutoClaimLobby = false,
     }
-    local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.45, ShopDelay = 1.5 }
+    local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.3, ShopDelay = 1.0, AbilityRange = 120, AbilityCooldown = 0.6 }
     local avoidOpts = {
         TargetPriority = "Nearest", TargetFilter = "",
         FarmMode = "Off", FarmRange = 2000, Standoff = 16, HoverHeight = 14, OrbitSpeed = 3.2,
         AutoDodge = false, SafeMode = false, SafeHpThreshold = 35, SafeRecoverHp = 75,
     }
-    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0, lastLobbyAct = 0, inSafeMode = false }
+    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0, lastLobbyAct = 0, inSafeMode = false, abilityLast = { 0, 0, 0 }, healthLevel = 0, tierLevel = 0 }
+
+    -- Resolve the player's current shop level from attributes (player, character, or HUD value), fall back to local counter
+    local function readLevel(names, fallback)
+        for _, n in ipairs(names) do
+            local v = LocalPlayer:GetAttribute(n)
+            if type(v) ~= "number" and LocalPlayer.Character then v = LocalPlayer.Character:GetAttribute(n) end
+            if type(v) == "number" then return v, true end
+        end
+        return fallback, false
+    end
 
     MainTab:CreateSection("Combat")
     MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target Hit + Punch)", CurrentValue = false, Flag = "SurvKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto Punch (Target Priority)", CurrentValue = false, Flag = "SurvAutoPunch", Callback = function(v) state.AutoPunch = v end })
     MainTab:CreateToggle({ Name = "Auto Hit (Target Priority)", CurrentValue = false, Flag = "SurvAutoHit", Callback = function(v) state.AutoHit = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability (Cluster Aim)", CurrentValue = false, Flag = "SurvAutoAbility", Callback = function(v) state.AutoAbility = v end })
+    MainTab:CreateToggle({ Name = "Auto Abilities (Aimed at Target)", CurrentValue = false, Flag = "SurvAutoAbility", Callback = function(v) state.AutoAbility = v end })
+    MainTab:CreateToggle({ Name = "  Use Ability 1", CurrentValue = true, Flag = "SurvAb1", Callback = function(v) state.AbilitySlots[1] = v end })
+    MainTab:CreateToggle({ Name = "  Use Ability 2", CurrentValue = true, Flag = "SurvAb2", Callback = function(v) state.AbilitySlots[2] = v end })
+    MainTab:CreateToggle({ Name = "  Use Ability 3", CurrentValue = true, Flag = "SurvAb3", Callback = function(v) state.AbilitySlots[3] = v end })
+    MainTab:CreateSlider({ Name = "Ability Range", Range = { 20, 300 }, Increment = 10, CurrentValue = 120, Flag = "SurvAbRange", Callback = function(v) config.AbilityRange = v end })
+    MainTab:CreateSlider({ Name = "Ability Retry Interval (s)", Range = { 0.2, 5 }, Increment = 0.1, CurrentValue = 0.6, Flag = "SurvAbCd", Callback = function(v) config.AbilityCooldown = v end })
     MainTab:CreateToggle({ Name = "Smart Auto Utilities (Adapts to Class/Gear)", CurrentValue = false, Flag = "SurvSmartUtils", Callback = function(v) state.SmartUtilities = v end })
     MainTab:CreateSlider({ Name = "Attack Range", Range = { 10, 120 }, Increment = 5, CurrentValue = config.AttackRange, Flag = "SurvRange", Callback = function(v) config.AttackRange = v end })
 
@@ -2495,7 +2511,6 @@ modules.games[10774906753] = function(ctx)
     })
     MainTab:CreateToggle({ Name = "Auto Buy Health", CurrentValue = false, Flag = "SurvAutoHealth", Callback = function(v) state.AutoBuyHealth = v end })
     MainTab:CreateToggle({ Name = "Auto Buy Tier / TierUp", CurrentValue = false, Flag = "SurvAutoTier", Callback = function(v) state.AutoBuyTier = v end })
-    MainTab:CreateToggle({ Name = "Auto Upgrade", CurrentValue = false, Flag = "SurvAutoUpgrade", Callback = function(v) state.AutoUpgrade = v end })
     MainTab:CreateDropdown({
         Name = "Post-Match Action",
         Options = { "None", "Auto Replay", "Auto Return to Lobby" },
@@ -2617,10 +2632,20 @@ modules.games[10774906753] = function(ctx)
             if folder and (state.AutoAbility or state.SmartUtilities) then
                 pcall(function()
                     if state.AutoAbility and AbilityRemote then
-                        local _, _, dir, pos = S.getTarget(LocalPlayer, folder, config.AttackRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
-                        if dir and pos then
-                            if AbilityCastRemote then AbilityCastRemote:FireServer(dir, pos) end
-                            AbilityRemote:FireServer(dir, pos)
+                        -- Captured signature: Ability:FireServer(slot:number, aimDirection:Vector3 (3D, includes Y))
+                        local root = S.getCharacterRoot(LocalPlayer)
+                        local _, tpart = S.getTarget(LocalPlayer, folder, config.AbilityRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
+                        if root and tpart then
+                            local aim = (tpart.Position - root.Position)
+                            if aim.Magnitude > 0.001 then
+                                aim = aim.Unit
+                                for slot = 1, 3 do
+                                    if state.AbilitySlots[slot] and (now - runtime.abilityLast[slot]) >= config.AbilityCooldown then
+                                        runtime.abilityLast[slot] = now
+                                        AbilityRemote:FireServer(slot, aim)
+                                    end
+                                end
+                            end
                         end
                     end
                     if state.SmartUtilities then
@@ -2661,12 +2686,23 @@ modules.games[10774906753] = function(ctx)
     task.spawn(function()
         while not ctx.isUnloaded() do
             if state.AutoSkip and SkipVoteRemote then pcall(function() SkipVoteRemote:FireServer() end) end
-            if state.AutoBuyHealth and BuyHealthRemote then pcall(function() BuyHealthRemote:FireServer() end) end
-            if state.AutoBuyTier then
-                if BuyTierRemote then pcall(function() BuyTierRemote:FireServer() end) end
-                if TierUpRemote then pcall(function() TierUpRemote:FireServer() end) end
+            -- Captured signatures: BuyHealth:FireServer(nextHealthLevel:number), BuyTier:FireServer(nextTier:number)
+            if state.AutoBuyHealth and BuyHealthRemote then
+                pcall(function()
+                    local cur, fromAttr = readLevel({ "HealthLevel", "Health_Level", "HealthTier" }, runtime.healthLevel)
+                    local nextLevel = cur + 1
+                    if not fromAttr then runtime.healthLevel = nextLevel end
+                    BuyHealthRemote:FireServer(nextLevel)
+                end)
             end
-            if state.AutoUpgrade and UpgradeRemote then pcall(function() UpgradeRemote:FireServer() end) end
+            if state.AutoBuyTier and BuyTierRemote then
+                pcall(function()
+                    local cur, fromAttr = readLevel({ "Tier", "TierLevel", "PlayerTier" }, runtime.tierLevel)
+                    local nextTier = cur + 1
+                    if not fromAttr then runtime.tierLevel = nextTier end
+                    BuyTierRemote:FireServer(nextTier)
+                end)
+            end
             if ResultChoiceRemote then
                 if state.PostMatchAction == "Auto Replay" then
                     pcall(function() ResultChoiceRemote:FireServer("Retry") end)
