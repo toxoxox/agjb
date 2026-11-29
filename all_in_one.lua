@@ -2424,6 +2424,7 @@ end
 modules.games[10774906753] = function(ctx)
     local MainTab = ctx.MainTab
     local PlayerTab = ctx.PlayerTab
+    local Window = ctx.Window
     local LocalPlayer = ctx.LocalPlayer
     local ReplicatedStorage = ctx.ReplicatedStorage
     local RunService = ctx.RunService
@@ -2448,6 +2449,7 @@ modules.games[10774906753] = function(ctx)
     -- Lobby remotes
     local PlayRemote = Remotes and Remotes:FindFirstChild("Play")
     local PartyStartRemote = Remotes and Remotes:FindFirstChild("PartyStart")
+    local PartyLeaveRemote = Remotes and Remotes:FindFirstChild("PartyLeave")
     local ClaimDailyRemote = Remotes and Remotes:FindFirstChild("ClaimDaily")
     local ClaimGiftRemote = Remotes and Remotes:FindFirstChild("ClaimGift")
     local ClaimPassRemote = Remotes and Remotes:FindFirstChild("ClaimPass")
@@ -2458,12 +2460,12 @@ modules.games[10774906753] = function(ctx)
 
     local state = {
         KillAura = false, AutoPunch = false, AutoHit = false, AutoAbility = false,
-        AutoGrenade = false, AutoAirstrike = false, AutoBarricade = false,
+        SmartUtilities = false,
         AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false, AutoUpgrade = false,
         PostMatchAction = "None",
-        AutoPlayLobby = false, LobbyDifficulty = "Normal", AutoClaimLobby = false,
+        AutoJoinLobby = false, JoinMethod = "Both", LobbyDifficulty = "Normal", AutoClaimLobby = false,
     }
-    local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.45, ShopDelay = 1.5, MinCluster = 1 }
+    local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.45, ShopDelay = 1.5 }
     local avoidOpts = {
         TargetPriority = "Nearest", TargetFilter = "",
         FarmMode = "Off", FarmRange = 2000, Standoff = 16, HoverHeight = 14, OrbitSpeed = 3.2,
@@ -2471,42 +2473,15 @@ modules.games[10774906753] = function(ctx)
     }
     local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0, lastLobbyAct = 0, inSafeMode = false }
 
-    if isLobby then
-        MainTab:CreateSection("Lobby Auto-Play & Claim")
-        MainTab:CreateToggle({ Name = "Auto Play / Matchmake", CurrentValue = false, Flag = "SurvAutoPlayLobby", Callback = function(v) state.AutoPlayLobby = v end })
-        MainTab:CreateDropdown({
-            Name = "Match Difficulty",
-            Options = { "Easy", "Normal", "Hard", "Nightmare" },
-            CurrentOption = { "Normal" },
-            MultipleOptions = false,
-            Flag = "SurvLobbyDiff",
-            Callback = function(sel) state.LobbyDifficulty = (type(sel) == "table" and sel[1] or sel) or "Normal" end,
-        })
-        MainTab:CreateToggle({ Name = "Auto Claim Daily / Gifts / Pass / Bounties", CurrentValue = false, Flag = "SurvAutoClaim", Callback = function(v) state.AutoClaimLobby = v end })
-        MainTab:CreateButton({
-            Name = "Claim All Rewards Now",
-            Callback = function()
-                if ClaimDailyRemote then pcall(function() ClaimDailyRemote:FireServer() end) end
-                if ClaimGiftRemote then pcall(function() ClaimGiftRemote:FireServer() end) end
-                if ClaimPassRemote then pcall(function() ClaimPassRemote:FireServer() end) end
-                if GetBountiesRemote then pcall(function() GetBountiesRemote:FireServer() end) end
-            end,
-        })
-    end
-
     MainTab:CreateSection("Combat")
     MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target Hit + Punch)", CurrentValue = false, Flag = "SurvKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto Punch (Target Priority)", CurrentValue = false, Flag = "SurvAutoPunch", Callback = function(v) state.AutoPunch = v end })
     MainTab:CreateToggle({ Name = "Auto Hit (Target Priority)", CurrentValue = false, Flag = "SurvAutoHit", Callback = function(v) state.AutoHit = v end })
     MainTab:CreateToggle({ Name = "Auto Ability (Cluster Aim)", CurrentValue = false, Flag = "SurvAutoAbility", Callback = function(v) state.AutoAbility = v end })
+    MainTab:CreateToggle({ Name = "Smart Auto Utilities (Adapts to Class/Gear)", CurrentValue = false, Flag = "SurvSmartUtils", Callback = function(v) state.SmartUtilities = v end })
     MainTab:CreateSlider({ Name = "Attack Range", Range = { 10, 120 }, Increment = 5, CurrentValue = config.AttackRange, Flag = "SurvRange", Callback = function(v) config.AttackRange = v end })
 
     S.attachTargetingAndAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
-
-    MainTab:CreateSection("Smart Auto Utilities")
-    MainTab:CreateToggle({ Name = "Auto Grenade (Smart Cluster Aim)", CurrentValue = false, Flag = "SurvAutoGrenade", Callback = function(v) state.AutoGrenade = v end })
-    MainTab:CreateToggle({ Name = "Auto Airstrike (Smart Cluster Aim)", CurrentValue = false, Flag = "SurvAutoAirstrike", Callback = function(v) state.AutoAirstrike = v end })
-    MainTab:CreateToggle({ Name = "Smart Auto Barricade (Block Nearest)", CurrentValue = false, Flag = "SurvAutoBarricade", Callback = function(v) state.AutoBarricade = v end })
 
     MainTab:CreateSection("Waves, Shop & Post-Match")
     MainTab:CreateToggle({
@@ -2529,6 +2504,64 @@ modules.games[10774906753] = function(ctx)
         Flag = "SurvPostMatch",
         Callback = function(sel)
             state.PostMatchAction = (type(sel) == "table" and sel[1] or sel) or "None"
+        end,
+    })
+
+    -- Dedicated Lobby Tab
+    local LobbyTab = Window:CreateTab("Lobby", 4483362458)
+    LobbyTab:CreateSection("Auto Join & Matchmaking")
+    LobbyTab:CreateToggle({ Name = "Auto Join / Start Match", CurrentValue = false, Flag = "SurvAutoJoinLobby", Callback = function(v) state.AutoJoinLobby = v end })
+    LobbyTab:CreateDropdown({
+        Name = "Join Method",
+        Options = { "Both", "Play", "PartyStart" },
+        CurrentOption = { "Both" },
+        MultipleOptions = false,
+        Flag = "SurvJoinMethod",
+        Callback = function(sel) state.JoinMethod = (type(sel) == "table" and sel[1] or sel) or "Both" end,
+    })
+    LobbyTab:CreateDropdown({
+        Name = "Match Difficulty",
+        Options = { "Easy", "Normal", "Hard", "Nightmare" },
+        CurrentOption = { "Normal" },
+        MultipleOptions = false,
+        Flag = "SurvLobbyDiff",
+        Callback = function(sel) state.LobbyDifficulty = (type(sel) == "table" and sel[1] or sel) or "Normal" end,
+    })
+    LobbyTab:CreateButton({
+        Name = "Join / Start Match Now",
+        Callback = function()
+            if (state.JoinMethod == "Both" or state.JoinMethod == "Play") and PlayRemote then
+                pcall(function() PlayRemote:FireServer(state.LobbyDifficulty) end)
+            end
+            if (state.JoinMethod == "Both" or state.JoinMethod == "PartyStart") and PartyStartRemote then
+                pcall(function() PartyStartRemote:FireServer(state.LobbyDifficulty) end)
+            end
+        end,
+    })
+    LobbyTab:CreateButton({
+        Name = "Leave Party",
+        Callback = function()
+            if PartyLeaveRemote then pcall(function() PartyLeaveRemote:FireServer() end) end
+        end,
+    })
+
+    LobbyTab:CreateSection("Rewards & Claims")
+    LobbyTab:CreateToggle({ Name = "Auto Claim Daily / Gifts / Pass / Bounties", CurrentValue = false, Flag = "SurvAutoClaim", Callback = function(v) state.AutoClaimLobby = v end })
+    LobbyTab:CreateButton({
+        Name = "Claim All Rewards Now",
+        Callback = function()
+            if ClaimDailyRemote then pcall(function() ClaimDailyRemote:FireServer() end) end
+            if ClaimGiftRemote then pcall(function() ClaimGiftRemote:FireServer() end) end
+            if ClaimPassRemote then pcall(function() ClaimPassRemote:FireServer() end) end
+            if GetBountiesRemote then pcall(function() GetBountiesRemote:FireServer() end) end
+            local lobbyModel = workspace:FindFirstChild("Lobby")
+            if lobbyModel and type(fireproximityprompt) == "function" then
+                for _, d in ipairs(lobbyModel:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") and d.Name == "FreeGift" then
+                        pcall(fireproximityprompt, d)
+                    end
+                end
+            end
         end,
     })
 
@@ -2581,36 +2614,42 @@ modules.games[10774906753] = function(ctx)
         while not ctx.isUnloaded() do
             local folder = workspace:FindFirstChild("Zombies") or ZombiesFolder
             local now = os.clock()
-            if folder and (state.AutoAbility or state.AutoGrenade or state.AutoAirstrike or state.AutoBarricade) then
+            if folder and (state.AutoAbility or state.SmartUtilities) then
                 pcall(function()
                     if state.AutoAbility and AbilityRemote then
-                        local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, folder, config.AttackRange)
+                        local _, _, dir, pos = S.getTarget(LocalPlayer, folder, config.AttackRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
                         if dir and pos then
                             if AbilityCastRemote then AbilityCastRemote:FireServer(dir, pos) end
                             AbilityRemote:FireServer(dir, pos)
                         end
                     end
-                    if state.AutoGrenade and GearRemote and (now - runtime.lastGrenade) >= 1.5 then
-                        local _, _, _, pos = S.getBestClusterTarget(LocalPlayer, folder, 120)
-                        if pos then
-                            runtime.lastGrenade = now
-                            GearRemote:FireServer("Grenade", pos)
+                    if state.SmartUtilities then
+                        -- Adaptive offensive gear (Grenade / Airstrike) aimed at best cluster
+                        if GearRemote then
+                            if (now - runtime.lastGrenade) >= 1.5 then
+                                local _, _, _, pos = S.getTarget(LocalPlayer, folder, 120, "Cluster", avoidOpts.TargetFilter)
+                                if pos then
+                                    runtime.lastGrenade = now
+                                    GearRemote:FireServer("Grenade", pos)
+                                end
+                            end
+                            if (now - runtime.lastAirstrike) >= 2.5 then
+                                local _, _, _, pos = S.getTarget(LocalPlayer, folder, 160, "Cluster", avoidOpts.TargetFilter)
+                                if pos then
+                                    runtime.lastAirstrike = now
+                                    GearRemote:FireServer("Airstrike", pos)
+                                end
+                            end
                         end
-                    end
-                    if state.AutoAirstrike and GearRemote and (now - runtime.lastAirstrike) >= 2.5 then
-                        local _, _, _, pos = S.getBestClusterTarget(LocalPlayer, folder, 160)
-                        if pos then
-                            runtime.lastAirstrike = now
-                            GearRemote:FireServer("Airstrike", pos)
-                        end
-                    end
-                    if state.AutoBarricade and BarricadeRemote and (now - runtime.lastBarricade) >= 4.0 then
-                        local root = S.getCharacterRoot(LocalPlayer)
-                        local _, _, dir, pos, dist = S.getNearestEntity(LocalPlayer, folder, 28)
-                        if root and dir and pos and dist then
-                            runtime.lastBarricade = now
-                            local placePos = root.Position + dir * math.min(dist * 0.5, 7)
-                            BarricadeRemote:FireServer(Vector3.new(placePos.X, root.Position.Y - 1.5, placePos.Z))
+                        -- Adaptive defensive utility (Barricade) when zombies approach within 26 studs
+                        if BarricadeRemote and (now - runtime.lastBarricade) >= 4.0 then
+                            local root = S.getCharacterRoot(LocalPlayer)
+                            local _, _, dir, pos, dist = S.getNearestEntity(LocalPlayer, folder, 26)
+                            if root and dir and pos and dist then
+                                runtime.lastBarricade = now
+                                local placePos = root.Position + dir * math.min(dist * 0.5, 7)
+                                BarricadeRemote:FireServer(Vector3.new(placePos.X, root.Position.Y - 1.5, placePos.Z))
+                            end
                         end
                     end
                 end)
@@ -2637,7 +2676,7 @@ modules.games[10774906753] = function(ctx)
             end
             if isLobby then
                 local now = os.clock()
-                if (now - runtime.lastLobbyAct) >= 5.0 then
+                if (now - runtime.lastLobbyAct) >= 4.0 then
                     runtime.lastLobbyAct = now
                     if state.AutoClaimLobby then
                         if ClaimDailyRemote then pcall(function() ClaimDailyRemote:FireServer() end) end
@@ -2645,9 +2684,13 @@ modules.games[10774906753] = function(ctx)
                         if ClaimPassRemote then pcall(function() ClaimPassRemote:FireServer() end) end
                         if GetBountiesRemote then pcall(function() GetBountiesRemote:FireServer() end) end
                     end
-                    if state.AutoPlayLobby then
-                        if PlayRemote then pcall(function() PlayRemote:FireServer(state.LobbyDifficulty) end) end
-                        if PartyStartRemote then pcall(function() PartyStartRemote:FireServer(state.LobbyDifficulty) end) end
+                    if state.AutoJoinLobby then
+                        if (state.JoinMethod == "Both" or state.JoinMethod == "Play") and PlayRemote then
+                            pcall(function() PlayRemote:FireServer(state.LobbyDifficulty) end)
+                        end
+                        if (state.JoinMethod == "Both" or state.JoinMethod == "PartyStart") and PartyStartRemote then
+                            pcall(function() PartyStartRemote:FireServer(state.LobbyDifficulty) end)
+                        end
                     end
                 end
             end
