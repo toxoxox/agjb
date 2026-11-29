@@ -21,6 +21,10 @@ local CoreGui = cloneref(game:GetService("CoreGui"))
 local TeleportService = cloneref(game:GetService("TeleportService"))
 
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    Players.PlayerAdded:Wait()
+    LocalPlayer = Players.LocalPlayer
+end
 
 if getgenv and getgenv()._UniversalReconUnload then
     pcall(getgenv()._UniversalReconUnload)
@@ -185,6 +189,23 @@ function scanners.scanWorkspace()
     return table.concat(lines, "\n")
 end
 
+local function safeRequire(mod, timeout)
+    local done, ok, res = false, false, nil
+    local co = task.spawn(function()
+        ok, res = pcall(require, mod)
+        done = true
+    end)
+    local deadline = os.clock() + (timeout or 0.12)
+    while not done and os.clock() < deadline do
+        task.wait()
+    end
+    if not done then
+        pcall(task.cancel, co)
+        return false, nil
+    end
+    return ok, res
+end
+
 function scanners.scanModules()
     local lines = { "=== MODULE CONFIGS (TABLE EXPORTS) ===" }
     local roots = { ReplicatedStorage, ReplicatedFirst, LocalPlayer:FindFirstChild("PlayerScripts") }
@@ -193,7 +214,7 @@ function scanners.scanModules()
         if root then
             for _, inst in ipairs(root:GetDescendants()) do
                 if inst:IsA("ModuleScript") then
-                    local ok, res = pcall(require, inst)
+                    local ok, res = safeRequire(inst, 0.12)
                     if ok and type(res) == "table" then
                         count += 1
                         local keys = {}
@@ -277,7 +298,7 @@ local function ensureSpyHook()
     end
     oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
         local method = getnamecallmethod()
-        if not unloaded and spyEnabled and not checkcaller() then
+        if not unloaded and spyEnabled and not checkcaller() and typeof(self) == "Instance" then
             if (method == "FireServer" and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent")))
                 or (method == "InvokeServer" and self:IsA("RemoteFunction")) then
                 local args = table.pack(...)

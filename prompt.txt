@@ -1,1 +1,1 @@
-i want you to make another tool that we can execute anytime to get ready for making exploits for all games
+make sure i can run the script in any game
