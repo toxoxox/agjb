@@ -1,1 +1,1 @@
-i dont want to run a lot of things, can you compact them into 1 file or just use GitHub and do the thing like this loadstring(game:HttpGet("https://raw.githubusercontent.com/buang5516/buanghub/main/BUANGHUB.lua"))()
+i want you to make another tool that we can execute anytime to get ready for making exploits for all games
