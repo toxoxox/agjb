@@ -1,0 +1,1974 @@
+-- c:\Users\Earl\OneDrive\Documents\agjb\all_in_one.lua
+-- All-in-One Compacted Suite (Game Suite + RemoteSpy + Game Inspector + Vuln Auditor + ReconDB Bridge)
+-- Run locally as 1 file, or host on GitHub and execute via:
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/<USER>/<REPO>/main/all_in_one.lua"))()
+
+local modules = {}
+
+modules.db_bridge = function()
+-- Reusable HTTP Bridge for sending recon dumps & remote captures to local recon_db_server.py (127.0.0.1:8765)
+-- Usage:
+--   1. Start `python recon_db_server.py` on Windows.
+--   2. Execute this script in-game (or paste into autoexec) to expose `getgenv().ReconDB`.
+--   3. Call `ReconDB.Send("my_script", "dump", text)` or `ReconDB.PushBatch(remotesTable)`.
+
+local HttpService = game:GetService("HttpService")
+local requestFn = request or http_request or (syn and syn.request) or (http and http.request)
+
+local ENDPOINT = "http://127.0.0.1:8765/ingest"
+
+local ReconDB = {}
+
+function ReconDB.Send(source, kind, payload)
+    if type(requestFn) ~= "function" then
+        warn("[ReconDB] No HTTP request function available on this executor")
+        return false, "no request function"
+    end
+    local body = HttpService:JSONEncode({
+        source = tostring(source or "client"),
+        kind = tostring(kind or "dump"),
+        place_id = game.PlaceId,
+        job_id = game.JobId,
+        payload = payload,
+    })
+    local ok, res = pcall(requestFn, {
+        Url = ENDPOINT,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = body,
+    })
+    return ok, res
+end
+
+function ReconDB.PushRemoteBatch(source, remoteEntries)
+    if type(requestFn) ~= "function" then
+        return false, "no request function"
+    end
+    local body = HttpService:JSONEncode({
+        source = tostring(source or "remote_spy"),
+        kind = "remote_batch",
+        place_id = game.PlaceId,
+        job_id = game.JobId,
+        remotes = remoteEntries,
+        payload = string.format("Batch of %d remote calls", #remoteEntries),
+    })
+    local ok, res = pcall(requestFn, {
+        Url = ENDPOINT,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = body,
+    })
+    return ok, res
+end
+
+if getgenv then
+    getgenv().ReconDB = ReconDB
+end
+
+-- Ping server on load to verify connection
+local ok, res = ReconDB.Send("db_bridge", "heartbeat", "Connected from PlaceId=" .. tostring(game.PlaceId))
+if ok then
+    print("[ReconDB] Bridge active -> " .. ENDPOINT)
+else
+    warn("[ReconDB] Could not reach " .. ENDPOINT .. " (is recon_db_server.py running?)")
+end
+
+return ReconDB
+end
+
+modules.remote_spy = function()
+-- Roblox Client Luau RemoteSpy (Executor / Windows x64)
+-- Usage:
+--   1. Execute this script in your executor after joining a game.
+--   2. A draggable "RemoteSpy" window appears (press RightShift to hide/show).
+--   3. Perform actions in-game to capture FireServer / InvokeServer calls.
+--   4. Click any entry on the left to inspect arguments and replay code on the right.
+--   5. Use "Copy Code", "Run Again", "Block Remote", "Ignore Remote", "Pause", or "Unload".
+
+local cloneref = cloneref or function(inst) return inst end
+local newcclosure = newcclosure or function(fn) return fn end
+local checkcaller = checkcaller or function() return false end
+local setclipboard = setclipboard or toclipboard or function() end
+
+local Players = cloneref(game:GetService("Players"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local CoreGui = cloneref(game:GetService("CoreGui"))
+
+local function getUiParent()
+    if type(gethui) == "function" then
+        local ok, res = pcall(gethui)
+        if ok and res then
+            return res
+        end
+    end
+    local okCore = pcall(function() return CoreGui.Name end)
+    if okCore then
+        return CoreGui
+    end
+    return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- Prevent duplicate instances on re-execution
+if getgenv and getgenv()._RemoteSpyUnload then
+    pcall(getgenv()._RemoteSpyUnload)
+end
+
+-- State
+local paused = false
+local unloaded = false
+local maxLogs = 200
+local logs = {}
+local pendingQueue = {}
+local blockedRemotes = {}
+local ignoredRemotes = {}
+local selectedLog = nil
+
+-- Serialization helpers
+local function getInstancePath(inst)
+    if typeof(inst) ~= "Instance" then
+        return tostring(inst)
+    end
+    if inst == game then
+        return "game"
+    end
+    local parts = {}
+    local cur = inst
+    while cur and cur ~= game do
+        local name = cur.Name
+        if cur.Parent == game then
+            table.insert(parts, 1, string.format('game:GetService("%s")', cur.ClassName))
+        elseif name:match("^[%a_][%w_]*$") then
+            table.insert(parts, 1, "." .. name)
+        else
+            table.insert(parts, 1, string.format("[%q]", name))
+        end
+        cur = cur.Parent
+    end
+    if #parts == 0 then
+        return "nil --[[" .. inst.Name .. "]]"
+    end
+    return table.concat(parts, "")
+end
+
+local function serializeValue(val, depth, seen)
+    depth = depth or 0
+    seen = seen or {}
+    if depth > 4 then
+        return '"<max depth>"'
+    end
+
+    local t = typeof(val)
+    if t == "nil" then
+        return "nil"
+    elseif t == "boolean" or t == "number" then
+        return tostring(val)
+    elseif t == "string" then
+        return string.format("%q", val)
+    elseif t == "Instance" then
+        return getInstancePath(val)
+    elseif t == "Vector3" then
+        return string.format("Vector3.new(%s, %s, %s)", val.X, val.Y, val.Z)
+    elseif t == "Vector2" then
+        return string.format("Vector2.new(%s, %s)", val.X, val.Y)
+    elseif t == "CFrame" then
+        return string.format("CFrame.new(%s)", table.concat({val:GetComponents()}, ", "))
+    elseif t == "Color3" then
+        return string.format("Color3.fromRGB(%d, %d, %d)", math.floor(val.R * 255 + 0.5), math.floor(val.G * 255 + 0.5), math.floor(val.B * 255 + 0.5))
+    elseif t == "UDim2" then
+        return string.format("UDim2.new(%s, %s, %s, %s)", val.X.Scale, val.X.Offset, val.Y.Scale, val.Y.Offset)
+    elseif t == "EnumItem" then
+        return tostring(val)
+    elseif t == "table" then
+        if seen[val] then
+            return '"<cyclic table>"'
+        end
+        seen[val] = true
+        local indent = string.rep("    ", depth + 1)
+        local closeIndent = string.rep("    ", depth)
+        local lines = {}
+        local isArray = (#val > 0)
+        if isArray then
+            for _, v in ipairs(val) do
+                table.insert(lines, indent .. serializeValue(v, depth + 1, seen))
+            end
+        else
+            for k, v in pairs(val) do
+                local keyStr
+                if type(k) == "string" and k:match("^[%a_][%w_]*$") then
+                    keyStr = k
+                else
+                    keyStr = "[" .. serializeValue(k, depth + 1, seen) .. "]"
+                end
+                table.insert(lines, indent .. keyStr .. " = " .. serializeValue(v, depth + 1, seen))
+            end
+        end
+        seen[val] = nil
+        if #lines == 0 then
+            return "{}"
+        end
+        return "{\n" .. table.concat(lines, ",\n") .. "\n" .. closeIndent .. "}"
+    else
+        return string.format("%s --[[%s]]", tostring(val), t)
+    end
+end
+
+local function buildReplayCode(remote, method, args)
+    local serializedArgs = {}
+    for i = 1, args.n do
+        table.insert(serializedArgs, serializeValue(args[i], 1, {}))
+    end
+    local remotePath = getInstancePath(remote)
+    if #serializedArgs == 0 then
+        return string.format("%s:%s()", remotePath, method)
+    end
+    return string.format("local args = {\n    %s\n}\n\n%s:%s(unpack(args))", table.concat(serializedArgs, ",\n    "), remotePath, method)
+end
+
+-- UI Construction
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "RSpy_" .. tostring(math.random(10000, 99999))
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 680, 0, 400)
+Main.Position = UDim2.new(0.5, -340, 0.5, -200)
+Main.BackgroundColor3 = Color3.fromRGB(22, 24, 29)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 8)
+MainCorner.Parent = Main
+
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 34)
+TopBar.BackgroundColor3 = Color3.fromRGB(30, 33, 40)
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Main
+
+local TopCorner = Instance.new("UICorner")
+TopCorner.CornerRadius = UDim.new(0, 8)
+TopCorner.Parent = TopBar
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(0, 220, 1, 0)
+Title.Position = UDim2.new(0, 12, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBold
+Title.Text = "RemoteSpy (RightShift)"
+Title.TextColor3 = Color3.fromRGB(230, 235, 245)
+Title.TextSize = 14
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TopBar
+
+local function makeTopButton(text, xOffset, color)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 68, 0, 24)
+    btn.Position = UDim2.new(1, xOffset, 0.5, -12)
+    btn.BackgroundColor3 = color
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamSemibold
+    btn.Text = text
+    btn.TextColor3 = Color3.fromRGB(240, 240, 245)
+    btn.TextSize = 12
+    btn.Parent = TopBar
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 5)
+    c.Parent = btn
+    return btn
+end
+
+local UnloadBtn = makeTopButton("Unload", -76, Color3.fromRGB(170, 55, 55))
+local ClearBtn = makeTopButton("Clear", -150, Color3.fromRGB(55, 60, 72))
+local PauseBtn = makeTopButton("Pause", -224, Color3.fromRGB(55, 60, 72))
+local CopyAllBtn = makeTopButton("Copy All", -298, Color3.fromRGB(48, 110, 185))
+
+-- Left list (captured remotes)
+local ListFrame = Instance.new("ScrollingFrame")
+ListFrame.Size = UDim2.new(0, 240, 1, -44)
+ListFrame.Position = UDim2.new(0, 8, 0, 40)
+ListFrame.BackgroundColor3 = Color3.fromRGB(17, 19, 24)
+ListFrame.BorderSizePixel = 0
+ListFrame.ScrollBarThickness = 4
+ListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+ListFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ListFrame.Parent = Main
+
+local ListLayout = Instance.new("UIListLayout")
+ListLayout.Padding = UDim.new(0, 4)
+ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ListLayout.Parent = ListFrame
+
+local ListPad = Instance.new("UIPadding")
+ListPad.PaddingTop = UDim.new(0, 4)
+ListPad.PaddingLeft = UDim.new(0, 4)
+ListPad.PaddingRight = UDim.new(0, 4)
+ListPad.Parent = ListFrame
+
+-- Right panel (code viewer + action bar)
+local RightPanel = Instance.new("Frame")
+RightPanel.Size = UDim2.new(1, -264, 1, -44)
+RightPanel.Position = UDim2.new(0, 256, 0, 40)
+RightPanel.BackgroundColor3 = Color3.fromRGB(17, 19, 24)
+RightPanel.BorderSizePixel = 0
+RightPanel.Parent = Main
+
+local CodeScroll = Instance.new("ScrollingFrame")
+CodeScroll.Size = UDim2.new(1, -12, 1, -44)
+CodeScroll.Position = UDim2.new(0, 6, 0, 6)
+CodeScroll.BackgroundTransparency = 1
+CodeScroll.BorderSizePixel = 0
+CodeScroll.ScrollBarThickness = 4
+CodeScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+CodeScroll.AutomaticCanvasSize = Enum.AutomaticSize.XY
+CodeScroll.Parent = RightPanel
+
+local CodeBox = Instance.new("TextBox")
+CodeBox.Size = UDim2.new(1, 0, 1, 0)
+CodeBox.AutomaticSize = Enum.AutomaticSize.XY
+CodeBox.BackgroundTransparency = 1
+CodeBox.ClearTextOnFocus = false
+CodeBox.TextEditable = false
+CodeBox.MultiLine = true
+CodeBox.Font = Enum.Font.Code
+CodeBox.Text = "-- Select a captured remote call on the left"
+CodeBox.TextColor3 = Color3.fromRGB(205, 220, 235)
+CodeBox.TextSize = 13
+CodeBox.TextXAlignment = Enum.TextXAlignment.Left
+CodeBox.TextYAlignment = Enum.TextYAlignment.Top
+CodeBox.Parent = CodeScroll
+
+local ActionBar = Instance.new("Frame")
+ActionBar.Size = UDim2.new(1, -12, 0, 28)
+ActionBar.Position = UDim2.new(0, 6, 1, -34)
+ActionBar.BackgroundTransparency = 1
+ActionBar.Parent = RightPanel
+
+local function makeActionBtn(text, xPos, width, color)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, width, 1, 0)
+    btn.Position = UDim2.new(0, xPos, 0, 0)
+    btn.BackgroundColor3 = color
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.GothamSemibold
+    btn.Text = text
+    btn.TextColor3 = Color3.fromRGB(240, 240, 245)
+    btn.TextSize = 12
+    btn.Parent = ActionBar
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 5)
+    c.Parent = btn
+    return btn
+end
+
+local CopyBtn = makeActionBtn("Copy Code", 0, 96, Color3.fromRGB(48, 110, 185))
+local RunBtn = makeActionBtn("Run Again", 104, 88, Color3.fromRGB(48, 145, 95))
+local BlockBtn = makeActionBtn("Block Remote", 200, 102, Color3.fromRGB(165, 95, 45))
+local IgnoreBtn = makeActionBtn("Ignore Remote", 310, 106, Color3.fromRGB(70, 75, 88))
+
+-- Dragging & Toggle logic
+local dragging, dragStart, startPos
+local dragConn1 = TopBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = Main.Position
+    end
+end)
+local dragConn2 = UserInputService.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+local dragConn3 = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = false
+    end
+end)
+local toggleConn = UserInputService.InputBegan:Connect(function(input, gp)
+    if not gp and input.KeyCode == Enum.KeyCode.RightShift then
+        Main.Visible = not Main.Visible
+    end
+end)
+
+-- Log entry management
+local function addLogEntry(remote, method, args)
+    if unloaded or paused or ignoredRemotes[remote] then
+        return
+    end
+
+    if #logs >= maxLogs then
+        local oldest = table.remove(logs, 1)
+        if oldest and oldest.Button then
+            oldest.Button:Destroy()
+        end
+    end
+
+    local entry = {
+        Remote = remote,
+        Method = method,
+        Args = args,
+        Code = buildReplayCode(remote, method, args),
+    }
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -4, 0, 28)
+    btn.BackgroundColor3 = Color3.fromRGB(28, 31, 38)
+    btn.BorderSizePixel = 0
+    btn.Font = Enum.Font.Gotham
+    btn.Text = string.format(" [%s] %s", method == "FireServer" and "RE" or "RF", remote.Name)
+    btn.TextColor3 = method == "FireServer" and Color3.fromRGB(240, 200, 110) or Color3.fromRGB(130, 195, 255)
+    btn.TextSize = 12
+    btn.TextTruncate = Enum.TextTruncate.AtEnd
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.LayoutOrder = -#logs - 1
+    btn.Parent = ListFrame
+
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 4)
+    c.Parent = btn
+
+    btn.MouseButton1Click:Connect(function()
+        selectedLog = entry
+        CodeBox.Text = entry.Code
+        BlockBtn.Text = blockedRemotes[entry.Remote] and "Unblock Remote" or "Block Remote"
+    end)
+
+    entry.Button = btn
+    table.insert(logs, entry)
+end
+
+-- Button handlers
+PauseBtn.MouseButton1Click:Connect(function()
+    paused = not paused
+    PauseBtn.Text = paused and "Resume" or "Pause"
+    PauseBtn.BackgroundColor3 = paused and Color3.fromRGB(170, 125, 45) or Color3.fromRGB(55, 60, 72)
+end)
+
+ClearBtn.MouseButton1Click:Connect(function()
+    for _, entry in ipairs(logs) do
+        if entry.Button then
+            entry.Button:Destroy()
+        end
+    end
+    logs = {}
+    selectedLog = nil
+    CodeBox.Text = "-- Cleared"
+end)
+
+CopyBtn.MouseButton1Click:Connect(function()
+    if selectedLog then
+        setclipboard(selectedLog.Code)
+    end
+end)
+
+CopyAllBtn.MouseButton1Click:Connect(function()
+    if #logs == 0 then
+        return
+    end
+    local chunks = {}
+    for i, entry in ipairs(logs) do
+        local name = (entry.Remote and entry.Remote.Name) or "Unknown"
+        table.insert(chunks, string.format("-- [%d] %s (%s)\n%s", i, name, entry.Method, entry.Code))
+    end
+    setclipboard(table.concat(chunks, "\n\n"))
+    CopyAllBtn.Text = "Copied!"
+    task.delay(1.2, function()
+        if not unloaded then
+            CopyAllBtn.Text = "Copy All"
+        end
+    end)
+end)
+
+RunBtn.MouseButton1Click:Connect(function()
+    if selectedLog and selectedLog.Remote then
+        local r = selectedLog.Remote
+        local m = selectedLog.Method
+        local a = selectedLog.Args
+        if m == "FireServer" then
+            r:FireServer(unpack(a, 1, a.n))
+        elseif m == "InvokeServer" then
+            task.spawn(function()
+                r:InvokeServer(unpack(a, 1, a.n))
+            end)
+        end
+    end
+end)
+
+BlockBtn.MouseButton1Click:Connect(function()
+    if selectedLog then
+        local r = selectedLog.Remote
+        blockedRemotes[r] = not blockedRemotes[r]
+        BlockBtn.Text = blockedRemotes[r] and "Unblock Remote" or "Block Remote"
+    end
+end)
+
+IgnoreBtn.MouseButton1Click:Connect(function()
+    if selectedLog then
+        ignoredRemotes[selectedLog.Remote] = true
+    end
+end)
+
+-- __namecall hook: zero colon-calls inside this function so L->namecall is never overwritten
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+    local method = getnamecallmethod()
+    if not unloaded and not checkcaller() and (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
+        local className = self.ClassName
+        if (method == "FireServer" and (className == "RemoteEvent" or className == "UnreliableRemoteEvent"))
+            or (method == "InvokeServer" and className == "RemoteFunction") then
+            if blockedRemotes[self] then
+                return nil
+            end
+            local args = table.pack(...)
+            table.insert(pendingQueue, { self, method, args })
+        end
+    end
+    return oldNamecall(self, ...)
+end))
+
+-- Drain queued logs on the elevated executor thread so gethui()/CoreGui access succeeds
+task.spawn(function()
+    while not unloaded do
+        if #pendingQueue > 0 then
+            local batch = pendingQueue
+            pendingQueue = {}
+            for _, item in ipairs(batch) do
+                pcall(addLogEntry, item[1], item[2], item[3])
+            end
+        end
+        task.wait()
+    end
+end)
+
+-- Unload / cleanup
+local function unload()
+    if unloaded then return end
+    unloaded = true
+    if dragConn1 then dragConn1:Disconnect() end
+    if dragConn2 then dragConn2:Disconnect() end
+    if dragConn3 then dragConn3:Disconnect() end
+    if toggleConn then toggleConn:Disconnect() end
+    pcall(function() hookmetamethod(game, "__namecall", oldNamecall) end)
+    ScreenGui:Destroy()
+    if getgenv then
+        getgenv()._RemoteSpyUnload = nil
+    end
+end
+
+if getgenv then
+    getgenv()._RemoteSpyUnload = unload
+end
+UnloadBtn.MouseButton1Click:Connect(unload)
+
+-- Mount UI
+ScreenGui.Parent = getUiParent()
+end
+
+modules.game_inspector = function()
+-- All-in-One Roblox Client Recon & Remote Validation Prober (Executor / Windows x64)
+-- Usage:
+--   1. Execute in-game. Press RightShift to hide/show.
+--   2. Click "Run Full Scan" to map Remotes, Workspace entity folders, Prompts/ClickDetectors, and GC/Module config tables.
+--   3. Switch tabs ("Remotes", "Entities", "Configs", "Prober") to inspect findings or probe RemoteFunction/RemoteEvent responses.
+--   4. Click "Copy Report" to copy the entire structured recon dump to your clipboard.
+
+local cloneref = cloneref or function(inst) return inst end
+local setclipboard = setclipboard or toclipboard or function() end
+
+local Players = cloneref(game:GetService("Players"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local CoreGui = cloneref(game:GetService("CoreGui"))
+
+local function getUiParent()
+    if type(gethui) == "function" then
+        local ok, res = pcall(gethui)
+        if ok and res then return res end
+    end
+    local okCore = pcall(function() return CoreGui.Name end)
+    if okCore then return CoreGui end
+    return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+if getgenv and getgenv()._GameInspectorUnload then
+    pcall(getgenv()._GameInspectorUnload)
+end
+
+local unloaded = false
+local reportSections = {
+    Remotes = {},
+    Entities = {},
+    Configs = {},
+    Prober = {},
+}
+
+local function getPath(inst)
+    if typeof(inst) ~= "Instance" then return tostring(inst) end
+    local parts = {}
+    local cur = inst
+    while cur and cur ~= game do
+        local n = cur.Name
+        if cur.Parent == game then
+            table.insert(parts, 1, string.format('game:GetService("%s")', cur.ClassName))
+        elseif n:match("^[%a_][%w_]*$") then
+            table.insert(parts, 1, "." .. n)
+        else
+            table.insert(parts, 1, string.format("[%q]", n))
+        end
+        cur = cur.Parent
+    end
+    return table.concat(parts, "")
+end
+
+-- Scanners
+local function scanRemotes()
+    local lines = {}
+    local found = {}
+    local roots = { ReplicatedStorage, workspace, Players.LocalPlayer }
+    for _, root in ipairs(roots) do
+        for _, inst in ipairs(root:GetDescendants()) do
+            local c = inst.ClassName
+            if c == "RemoteEvent" or c == "UnreliableRemoteEvent" or c == "RemoteFunction" then
+                local p = getPath(inst)
+                table.insert(found, { Instance = inst, Class = c, Path = p })
+                table.insert(lines, string.format("[%s] %s", c, p))
+            end
+        end
+    end
+    if #lines == 0 then
+        table.insert(lines, "-- No remotes found in ReplicatedStorage/Workspace/LocalPlayer")
+    end
+    reportSections.Remotes = lines
+    return found, table.concat(lines, "\n")
+end
+
+local function scanEntitiesAndInteractables()
+    local lines = {}
+    local folderCounts = {}
+    local prompts = {}
+    local clicks = {}
+    local touches = {}
+
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("Humanoid") and inst.Parent and inst.Parent:IsA("Model") then
+            local model = inst.Parent
+            if not Players:GetPlayerFromCharacter(model) then
+                local parentFolder = model.Parent and getPath(model.Parent) or "workspace"
+                folderCounts[parentFolder] = folderCounts[parentFolder] or { Count = 0, Sample = model }
+                folderCounts[parentFolder].Count += 1
+            end
+        elseif inst:IsA("ProximityPrompt") then
+            table.insert(prompts, getPath(inst))
+        elseif inst:IsA("ClickDetector") then
+            table.insert(clicks, getPath(inst))
+        elseif inst:IsA("TouchTransmitter") and inst.Parent then
+            table.insert(touches, getPath(inst.Parent))
+        end
+    end
+
+    table.insert(lines, "=== NPC / Enemy Folders (Non-Player Humanoids) ===")
+    local anyFolder = false
+    for folderPath, info in pairs(folderCounts) do
+        anyFolder = true
+        local sample = info.Sample
+        local root = sample:FindFirstChild("HumanoidRootPart") or sample.PrimaryPart
+        local attrs = {}
+        for k, v in pairs(sample:GetAttributes()) do
+            table.insert(attrs, string.format("%s=%s", k, tostring(v)))
+        end
+        table.insert(lines, string.format("- %s (count: %d) | sample: %s | root: %s | attrs: [%s]",
+            folderPath, info.Count, sample.Name, root and root.Name or "none", table.concat(attrs, ", ")))
+    end
+    if not anyFolder then
+        table.insert(lines, "- None found (enemies may use custom health attributes without Humanoid)")
+        -- Fallback: check models with Health attribute or NumberValue
+        for _, inst in ipairs(workspace:GetDescendants()) do
+            if inst:IsA("Model") and not Players:GetPlayerFromCharacter(inst) then
+                if inst:GetAttribute("Health") ~= nil or inst:GetAttribute("HP") ~= nil or inst:FindFirstChild("Health") then
+                    local parentPath = inst.Parent and getPath(inst.Parent) or "workspace"
+                    table.insert(lines, string.format("- [CustomHP] %s -> %s", parentPath, inst.Name))
+                end
+            end
+        end
+    end
+
+    table.insert(lines, "\n=== ProximityPrompts (" .. #prompts .. ") ===")
+    for i = 1, math.min(#prompts, 30) do table.insert(lines, "- " .. prompts[i]) end
+
+    table.insert(lines, "\n=== ClickDetectors (" .. #clicks .. ") ===")
+    for i = 1, math.min(#clicks, 30) do table.insert(lines, "- " .. clicks[i]) end
+
+    table.insert(lines, "\n=== TouchTransmitters (" .. #touches .. ") ===")
+    for i = 1, math.min(#touches, 30) do table.insert(lines, "- " .. touches[i]) end
+
+    reportSections.Entities = lines
+    return table.concat(lines, "\n")
+end
+
+local interestingKeys = {
+    "Damage", "Cooldown", "FireRate", "WalkSpeed", "JumpPower", "Range",
+    "Cost", "Price", "Currency", "Health", "MaxHealth", "Speed", "Delay",
+    "Stamina", "Mana", "Crit", "Potency", "Radius", "Duration"
+}
+
+local function safeRequireWithTimeout(modScript, timeoutSec)
+    local done = false
+    local ok, res = false, nil
+    local co = task.spawn(function()
+        ok, res = pcall(require, modScript)
+        done = true
+    end)
+    local deadline = os.clock() + (timeoutSec or 0.1)
+    while not done and os.clock() < deadline do
+        task.wait()
+    end
+    if not done then
+        pcall(task.cancel, co)
+        return false, "timed out (yielding module)"
+    end
+    return ok, res
+end
+
+local function scanConfigs()
+    local lines = {}
+    local seen = {}
+
+    -- 1. Loaded ModuleScripts (fast & non-blocking) + ReplicatedStorage with timeout
+    table.insert(lines, "=== Loaded / ReplicatedStorage ModuleScripts ===")
+    local checkedMods = {}
+    local modList = {}
+    if type(getloadedmodules) == "function" then
+        for _, m in ipairs(getloadedmodules()) do
+            if not checkedMods[m] then
+                checkedMods[m] = true
+                table.insert(modList, m)
+            end
+        end
+    end
+    for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+        if inst:IsA("ModuleScript") and not checkedMods[inst] then
+            checkedMods[inst] = true
+            table.insert(modList, inst)
+        end
+    end
+
+    for _, inst in ipairs(modList) do
+        local ok, mod = safeRequireWithTimeout(inst, 0.08)
+        if ok and type(mod) == "table" then
+            local keys = {}
+            for k in pairs(mod) do
+                table.insert(keys, tostring(k))
+                if #keys >= 8 then break end
+            end
+            table.insert(lines, string.format("- %s | keys: {%s}", getPath(inst), table.concat(keys, ", ")))
+        elseif not ok and mod == "timed out (yielding module)" then
+            table.insert(lines, string.format("- %s | [skipped: yielding module]", getPath(inst)))
+        end
+    end
+
+    -- 2. Live GC tables matching combat/stat keys
+    table.insert(lines, "\n=== Live GC Stat/Config Tables ===")
+    if type(getgc) == "function" then
+        local count = 0
+        for _, obj in ipairs(getgc(true)) do
+            if type(obj) == "table" and not seen[obj] then
+                for _, k in ipairs(interestingKeys) do
+                    if rawget(obj, k) ~= nil then
+                        seen[obj] = true
+                        count += 1
+                        local preview = {}
+                        for tk, tv in pairs(obj) do
+                            if type(tv) ~= "table" and type(tv) ~= "function" then
+                                table.insert(preview, string.format("%s=%s", tostring(tk), tostring(tv)))
+                                if #preview >= 6 then break end
+                            end
+                        end
+                        table.insert(lines, string.format("- [GC #%d] {%s}", count, table.concat(preview, ", ")))
+                        break
+                    end
+                end
+                if count >= 40 then break end
+            end
+        end
+    else
+        table.insert(lines, "- getgc() unavailable on this executor")
+    end
+
+    reportSections.Configs = lines
+    return table.concat(lines, "\n")
+end
+
+-- Remote Prober (tests return values / error behavior on InvokeServer or FireServer)
+local function runRemoteProbe(remoteList)
+    local lines = { "=== Remote Validation Probe ===" }
+    local upgradeRemote = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("UpgradeAction")
+    if upgradeRemote and upgradeRemote:IsA("RemoteFunction") then
+        local done = false
+        local ok, res = false, nil
+        local co = task.spawn(function()
+            ok, res = pcall(function()
+                return upgradeRemote:InvokeServer("Buy")
+            end)
+            done = true
+        end)
+        local deadline = os.clock() + 1.0
+        while not done and os.clock() < deadline do
+            task.wait()
+        end
+        if not done then
+            pcall(task.cancel, co)
+            table.insert(lines, "UpgradeAction:InvokeServer('Buy') -> timed out (>1s)")
+        else
+            table.insert(lines, string.format("UpgradeAction:InvokeServer('Buy') -> ok=%s, res=%s", tostring(ok), tostring(res)))
+            if type(res) == "table" then
+                for k, v in pairs(res) do
+                    table.insert(lines, string.format("  [%s] = %s", tostring(k), tostring(v)))
+                end
+            end
+        end
+    end
+
+    local combatRemote = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("Combat")
+    if combatRemote and combatRemote:IsA("RemoteEvent") then
+        local ok1 = pcall(function()
+            combatRemote:FireServer("M1", Vector3.new(0, 0, -1))
+        end)
+        table.insert(lines, string.format("Combat:FireServer('M1', unitVec) -> ok=%s (check in-game if animation/hit triggers)", tostring(ok1)))
+    end
+
+    table.insert(lines, "\nTotal Remotes Discovered: " .. tostring(#remoteList))
+    reportSections.Prober = lines
+    return table.concat(lines, "\n")
+end
+
+-- UI Construction
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "GInsp_" .. tostring(math.random(10000, 99999))
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 720, 0, 440)
+Main.Position = UDim2.new(0.5, -360, 0.5, -220)
+Main.BackgroundColor3 = Color3.fromRGB(20, 22, 27)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Parent = ScreenGui
+
+local mc = Instance.new("UICorner")
+mc.CornerRadius = UDim.new(0, 8)
+mc.Parent = Main
+
+local TopBar = Instance.new("Frame")
+TopBar.Size = UDim2.new(1, 0, 0, 36)
+TopBar.BackgroundColor3 = Color3.fromRGB(28, 31, 38)
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Main
+
+local tc = Instance.new("UICorner")
+tc.CornerRadius = UDim.new(0, 8)
+tc.Parent = TopBar
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(0, 240, 1, 0)
+Title.Position = UDim2.new(0, 12, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBold
+Title.Text = "Game Inspector (RightShift)"
+Title.TextColor3 = Color3.fromRGB(230, 235, 245)
+Title.TextSize = 14
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TopBar
+
+local function makeBtn(parent, text, pos, size, color)
+    local b = Instance.new("TextButton")
+    b.Size = size
+    b.Position = pos
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.Font = Enum.Font.GothamSemibold
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(240, 240, 245)
+    b.TextSize = 12
+    b.Parent = parent
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 5)
+    c.Parent = b
+    return b
+end
+
+local UnloadBtn = makeBtn(TopBar, "Unload", UDim2.new(1, -76, 0.5, -12), UDim2.new(0, 68, 0, 24), Color3.fromRGB(170, 55, 55))
+local CopyReportBtn = makeBtn(TopBar, "Copy Report", UDim2.new(1, -174, 0.5, -12), UDim2.new(0, 92, 0, 24), Color3.fromRGB(48, 110, 185))
+local ScanBtn = makeBtn(TopBar, "Run Full Scan", UDim2.new(1, -280, 0.5, -12), UDim2.new(0, 100, 0, 24), Color3.fromRGB(48, 145, 95))
+
+-- Tab bar
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 28)
+TabBar.Position = UDim2.new(0, 8, 0, 42)
+TabBar.BackgroundTransparency = 1
+TabBar.Parent = Main
+
+local tabNames = { "Remotes", "Entities", "Configs", "Prober" }
+local tabTexts = {
+    Remotes = "-- Click 'Run Full Scan' to start",
+    Entities = "-- Click 'Run Full Scan' to start",
+    Configs = "-- Click 'Run Full Scan' to start",
+    Prober = "-- Click 'Run Full Scan' to probe",
+}
+local activeTab = "Remotes"
+local tabButtons = {}
+
+-- Output viewer
+local OutScroll = Instance.new("ScrollingFrame")
+OutScroll.Size = UDim2.new(1, -16, 1, -82)
+OutScroll.Position = UDim2.new(0, 8, 0, 76)
+OutScroll.BackgroundColor3 = Color3.fromRGB(15, 17, 21)
+OutScroll.BorderSizePixel = 0
+OutScroll.ScrollBarThickness = 5
+OutScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+OutScroll.AutomaticCanvasSize = Enum.AutomaticSize.XY
+OutScroll.Parent = Main
+
+local OutBox = Instance.new("TextBox")
+OutBox.Size = UDim2.new(1, -12, 1, -12)
+OutBox.Position = UDim2.new(0, 6, 0, 6)
+OutBox.AutomaticSize = Enum.AutomaticSize.XY
+OutBox.BackgroundTransparency = 1
+OutBox.ClearTextOnFocus = false
+OutBox.TextEditable = false
+OutBox.MultiLine = true
+OutBox.Font = Enum.Font.Code
+OutBox.Text = tabTexts.Remotes
+OutBox.TextColor3 = Color3.fromRGB(205, 220, 235)
+OutBox.TextSize = 13
+OutBox.TextXAlignment = Enum.TextXAlignment.Left
+OutBox.TextYAlignment = Enum.TextYAlignment.Top
+OutBox.Parent = OutScroll
+
+local function selectTab(name)
+    activeTab = name
+    OutBox.Text = tabTexts[name] or ""
+    for tName, btn in pairs(tabButtons) do
+        btn.BackgroundColor3 = (tName == name) and Color3.fromRGB(48, 110, 185) or Color3.fromRGB(42, 46, 56)
+    end
+end
+
+for i, name in ipairs(tabNames) do
+    local b = makeBtn(TabBar, name, UDim2.new(0, (i - 1) * 96, 0, 0), UDim2.new(0, 90, 1, 0), Color3.fromRGB(42, 46, 56))
+    tabButtons[name] = b
+    b.MouseButton1Click:Connect(function()
+        selectTab(name)
+    end)
+end
+selectTab("Remotes")
+
+ScanBtn.MouseButton1Click:Connect(function()
+    if ScanBtn.Text ~= "Run Full Scan" then return end
+    task.spawn(function()
+        ScanBtn.Text = "Remotes..."
+        local remoteList, rText = scanRemotes()
+        tabTexts.Remotes = rText
+
+        ScanBtn.Text = "Entities..."
+        tabTexts.Entities = scanEntitiesAndInteractables()
+
+        ScanBtn.Text = "Configs..."
+        tabTexts.Configs = scanConfigs()
+
+        ScanBtn.Text = "Probing..."
+        tabTexts.Prober = runRemoteProbe(remoteList)
+
+        selectTab(activeTab)
+        if not unloaded then
+            ScanBtn.Text = "Run Full Scan"
+        end
+    end)
+end)
+
+CopyReportBtn.MouseButton1Click:Connect(function()
+    local full = table.concat({
+        "=== REMOTES ===\n" .. tabTexts.Remotes,
+        "=== ENTITIES & INTERACTABLES ===\n" .. tabTexts.Entities,
+        "=== CONFIGS & GC TABLES ===\n" .. tabTexts.Configs,
+        "=== PROBER ===\n" .. tabTexts.Prober,
+    }, "\n\n")
+    setclipboard(full)
+    CopyReportBtn.Text = "Copied!"
+    task.delay(1.2, function()
+        if not unloaded then
+            CopyReportBtn.Text = "Copy Report"
+        end
+    end)
+end)
+
+-- Dragging & Toggle
+local dragging, dragStart, startPos
+local c1 = TopBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = Main.Position
+    end
+end)
+local c2 = UserInputService.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local d = input.Position - dragStart
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end)
+local c3 = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = false
+    end
+end)
+local c4 = UserInputService.InputBegan:Connect(function(input, gp)
+    if not gp and input.KeyCode == Enum.KeyCode.RightShift then
+        Main.Visible = not Main.Visible
+    end
+end)
+
+local function unload()
+    if unloaded then return end
+    unloaded = true
+    if c1 then c1:Disconnect() end
+    if c2 then c2:Disconnect() end
+    if c3 then c3:Disconnect() end
+    if c4 then c4:Disconnect() end
+    ScreenGui:Destroy()
+    if getgenv then getgenv()._GameInspectorUnload = nil end
+end
+
+if getgenv then getgenv()._GameInspectorUnload = unload end
+UnloadBtn.MouseButton1Click:Connect(unload)
+
+ScreenGui.Parent = getUiParent()
+end
+
+modules.vuln_auditor = function()
+-- Automated Remote & Client-Server Validation Auditor
+-- Usage: Run in-game. Scans GC function constants for hidden remote actions, inspects GetData/UnitConfig,
+--        and probes UpgradeAction/TutorialAction/ReviveAction boundaries. Copies full report to clipboard.
+
+local setclipboard = setclipboard or toclipboard or function() end
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local out = {}
+local function add(line)
+    table.insert(out, tostring(line))
+end
+
+local function dumpSimple(val, depth)
+    depth = depth or 0
+    if type(val) ~= "table" or depth > 3 then
+        return tostring(val)
+    end
+    local parts = {}
+    local count = 0
+    for k, v in pairs(val) do
+        count += 1
+        if count > 12 then
+            table.insert(parts, "...")
+            break
+        end
+        table.insert(parts, tostring(k) .. "=" .. dumpSimple(v, depth + 1))
+    end
+    return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+-- 1. Scan GC functions for all string constants near Remote calls
+add("=== 1. GC REMOTE ACTION SIGNATURES ===")
+local interestingRemoteNames = {
+    Combat = true, UpgradeAction = true, UnitAction = true,
+    RoundAction = true, ReviveAction = true, TutorialAction = true,
+    SettingsAction = true, Showcase = true, GetData = true,
+}
+if type(getgc) == "function" and debug and type(debug.getconstants) == "function" then
+    local seen = {}
+    for _, fn in ipairs(getgc(false)) do
+        if type(fn) == "function" and islclosure and islclosure(fn) then
+            local ok, consts = pcall(debug.getconstants, fn)
+            if ok and type(consts) == "table" then
+                local matchedRemote = nil
+                local strConsts = {}
+                for _, c in ipairs(consts) do
+                    if type(c) == "string" then
+                        if interestingRemoteNames[c] then
+                            matchedRemote = c
+                        elseif #c > 1 and #c < 36 then
+                            table.insert(strConsts, c)
+                        end
+                    end
+                end
+                if matchedRemote and #strConsts > 0 then
+                    local info = debug.getinfo and debug.getinfo(fn)
+                    local src = info and info.short_src or "?"
+                    local sig = matchedRemote .. "|" .. src .. "|" .. table.concat(strConsts, ",")
+                    if not seen[sig] then
+                        seen[sig] = true
+                        add(string.format("- [%s] (%s): %s", matchedRemote, src, table.concat(strConsts, ", ")))
+                    end
+                end
+            end
+        end
+    end
+else
+    add("- getgc / debug.getconstants unavailable on this executor")
+end
+
+-- 2. GetData & UnitConfig / ClassInfo dump
+add("\n=== 2. GETDATA SNAPSHOT ===")
+local getData = Remotes:FindFirstChild("GetData")
+if getData and getData:IsA("RemoteFunction") then
+    local ok, data = pcall(function() return getData:InvokeServer() end)
+    add("GetData:InvokeServer() ok=" .. tostring(ok) .. " -> " .. dumpSimple(data, 0))
+end
+
+add("\n=== 3. UNITCONFIG & TUTORIALINFO ===")
+local unitCfg = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UnitConfig")
+if unitCfg then
+    local ok, mod = pcall(require, unitCfg)
+    if ok and type(mod) == "table" then
+        add("UnitConfig: " .. dumpSimple(mod, 0))
+    end
+end
+local tutCfg = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("TutorialInfo")
+if tutCfg then
+    local ok, mod = pcall(require, tutCfg)
+    if ok and type(mod) == "table" then
+        add("TutorialInfo: " .. dumpSimple(mod, 0))
+    end
+end
+
+-- 3. Boundary Probes (non-destructive)
+add("\n=== 4. VALIDATION PROBES ===")
+local function safeInvokeWithTimeout(rf, timeout, ...)
+    local args = table.pack(...)
+    local done, ok, res = false, false, nil
+    local co = task.spawn(function()
+        ok, res = pcall(function()
+            return rf:InvokeServer(table.unpack(args, 1, args.n))
+        end)
+        done = true
+    end)
+    local deadline = os.clock() + (timeout or 1.0)
+    while not done and os.clock() < deadline do
+        task.wait()
+    end
+    if not done then
+        pcall(task.cancel, co)
+        return false, "<timed out>"
+    end
+    return ok, res
+end
+
+local upgradeRF = Remotes:FindFirstChild("UpgradeAction")
+if upgradeRF then
+    -- Probe Pick without Buy
+    local okPick, resPick = safeInvokeWithTimeout(upgradeRF, 1.0, "Pick", "Executioner")
+    add(string.format("UpgradeAction('Pick', 'Executioner') without Buy -> ok=%s, res=%s", tostring(okPick), dumpSimple(resPick, 0)))
+end
+
+local reviveRF = Remotes:FindFirstChild("ReviveAction")
+if reviveRF then
+    local okRev, resRev = safeInvokeWithTimeout(reviveRF, 1.0, "Revive")
+    add(string.format("ReviveAction('Revive') while alive -> ok=%s, res=%s", tostring(okRev), dumpSimple(resRev, 0)))
+end
+
+local unitRF = Remotes:FindFirstChild("UnitAction")
+if unitRF then
+    local okUnit, resUnit = safeInvokeWithTimeout(unitRF, 1.0, "List")
+    add(string.format("UnitAction('List') -> ok=%s, res=%s", tostring(okUnit), dumpSimple(resUnit, 0)))
+end
+
+local result = table.concat(out, "\n")
+setclipboard(result)
+print("[vuln_auditor] Copied " .. tostring(#result) .. " bytes to clipboard.")
+
+-- Also push to local recon_db_server.py if running
+local reqFn = request or http_request or (syn and syn.request) or (http and http.request)
+if type(reqFn) == "function" then
+    local HttpService = game:GetService("HttpService")
+    pcall(reqFn, {
+        Url = "http://127.0.0.1:8765/ingest",
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode({
+            source = "vuln_auditor",
+            kind = "audit_report",
+            place_id = game.PlaceId,
+            job_id = game.JobId,
+            payload = result,
+        }),
+    })
+end
+end
+
+-- Initialize ReconDB bridge immediately
+pcall(modules.db_bridge)
+
+-- Launch Main Game Suite
+do
+-- All-in-One Suite (Rayfield UI + Kill Aura + Safe Hover / Orbit Avoidance + Auto-Upgrade + Auto-Skip)
+-- Usage:
+--   1. Execute in-game. Press K (Rayfield default) to toggle UI.
+--   2. Enable "Safe Hover Farm (No Hit)" + "Kill Aura" + "Auto Skip" + "Auto Upgrade" for AFK farming without taking ground hits.
+
+local cloneref = cloneref or function(inst) return inst end
+local setclipboard = setclipboard or toclipboard or function() end
+
+local Players = cloneref(game:GetService("Players"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local RunService = cloneref(game:GetService("RunService"))
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local CombatRemote = Remotes:WaitForChild("Combat")
+local UpgradeRemote = Remotes:WaitForChild("UpgradeAction")
+local RoundRemote = Remotes:WaitForChild("RoundAction")
+local EnemiesFolder = workspace:WaitForChild("Enemies")
+
+if getgenv and getgenv()._GameSuiteUnload then
+    pcall(getgenv()._GameSuiteUnload)
+end
+
+-- Load Rayfield UI Library
+local okRay, Rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+end)
+if not okRay or not Rayfield then
+    warn("[GameSuite] Failed to load Rayfield UI:", tostring(Rayfield))
+    return
+end
+
+-- State & Config
+local unloaded = false
+local orbitAngle = 0
+local lastDodge = 0
+
+local state = {
+    KillAura = false,
+    AutoM1 = false,
+    AutoAbility1 = false,
+    AutoAbility2 = false,
+    AutoAbility3 = false,
+    RemoteSnipe = false,
+    NoClientLock = false,
+    SafeHover = false,
+    KiteOrbit = false,
+    AutoDodge = false,
+    AutoSkip = false,
+    AutoUpgrade = false,
+    SpeedBoost = false,
+    EnemyOverlay = false,
+}
+
+local config = {
+    AttackRange = 60,
+    FarmRange = 2000,
+    HoverHeight = 18,
+    HoverStandoff = 26,
+    OrbitRadius = 22,
+    OrbitSpeed = 3.5,
+    DodgeRadius = 10,
+    M1Delay = 0.08,
+    KillAuraDelay = 0.06,
+    AbilityDelay = 0.45,
+    UpgradeDelay = 1.2,
+    WalkSpeed = 36,
+    UpgradePriority = {
+        "Executioner", "Limitless", "Vampiric", "SpiritOrbs", "Frostbite",
+        "Sharpness", "Potency", "QuickHands", "Focus", "PerfectFlash",
+        "IronSkin", "BattleScars", "Overdrive", "Adrenaline", "Ignite",
+        "Vitality", "Recovery", "Bounty", "Swiftness", "LightStep",
+        "DashStrike", "Infliction", "Drifter", "UnitPower", "UnitToughness", "Healer",
+    },
+}
+
+-- Helpers
+local function getCharacterRoot()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or hum.Health <= 0 or not root then
+        return nil, nil
+    end
+    return root, hum
+end
+
+local function getEnemyPart(enemy)
+    if enemy:IsA("BasePart") then
+        return enemy
+    elseif enemy:IsA("Model") then
+        return enemy:FindFirstChild("HumanoidRootPart")
+            or enemy.PrimaryPart
+            or enemy:FindFirstChildWhichIsA("BasePart")
+    end
+    return nil
+end
+
+local function isEnemyAlive(enemy)
+    local hpAttr = enemy:GetAttribute("Health") or enemy:GetAttribute("HP")
+    if type(hpAttr) == "number" and hpAttr <= 0 then
+        return false
+    end
+    local hum = enemy:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then
+        return false
+    end
+    return true
+end
+
+local function getNearestEnemy(maxRange)
+    local root = getCharacterRoot()
+    if not root then return nil end
+
+    local bestDist = maxRange or math.huge
+    local bestEnemy, bestPart = nil, nil
+
+    for _, enemy in ipairs(EnemiesFolder:GetChildren()) do
+        if isEnemyAlive(enemy) then
+            local part = getEnemyPart(enemy)
+            if part then
+                local dist = (part.Position - root.Position).Magnitude
+                if dist < bestDist then
+                    bestDist = dist
+                    bestEnemy = enemy
+                    bestPart = part
+                end
+            end
+        end
+    end
+
+    if bestPart then
+        local delta = bestPart.Position - root.Position
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
+        return bestEnemy, bestPart, dir, bestPart.Position, bestDist
+    end
+    return nil
+end
+
+-- Smart Cluster Targeter: prefers enemies grouped together (for AoE abilities) & low-HP finishers
+local function getBestClusterTarget(maxRange)
+    local root = getCharacterRoot()
+    if not root then return nil end
+
+    local candidates = {}
+    for _, enemy in ipairs(EnemiesFolder:GetChildren()) do
+        if isEnemyAlive(enemy) then
+            local part = getEnemyPart(enemy)
+            if part then
+                local dist = (part.Position - root.Position).Magnitude
+                if dist <= (maxRange or math.huge) then
+                    table.insert(candidates, { enemy = enemy, part = part, pos = part.Position, dist = dist })
+                end
+            end
+        end
+    end
+    if #candidates == 0 then return nil end
+
+    local best, bestScore = candidates[1], -math.huge
+    for _, c in ipairs(candidates) do
+        local neighbors = 0
+        for _, other in ipairs(candidates) do
+            if other ~= c and (other.pos - c.pos).Magnitude <= 16 then
+                neighbors += 1
+            end
+        end
+        local score = (neighbors * 25) - (c.dist * 0.4)
+        local hum = c.enemy:FindFirstChildOfClass("Humanoid")
+        if hum and hum.MaxHealth > 0 and (hum.Health / hum.MaxHealth) < 0.25 then
+            score += 35
+        end
+        if score > bestScore then
+            bestScore = score
+            best = c
+        end
+    end
+
+    local delta = best.pos - root.Position
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
+    return best.enemy, best.part, dir, best.pos, best.dist
+end
+
+-- Danger-Aware Standoff: picks the angle around target with fewest nearby enemies and no wall
+local function getSafestStandoffPos(rootPos, enemyPos, standoff)
+    local bestPos = enemyPos + Vector3.new(0, 0, standoff)
+    local bestScore = math.huge
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, EnemiesFolder }
+
+    local enemyPositions = {}
+    for _, e in ipairs(EnemiesFolder:GetChildren()) do
+        if isEnemyAlive(e) then
+            local p = getEnemyPart(e)
+            if p then table.insert(enemyPositions, p.Position) end
+        end
+    end
+
+    for i = 0, 7 do
+        local ang = (math.pi * 2 / 8) * i
+        local candidate = enemyPos + Vector3.new(math.cos(ang) * standoff, 0, math.sin(ang) * standoff)
+        local danger = 0
+        for _, ep in ipairs(enemyPositions) do
+            local d = (ep - candidate).Magnitude
+            if d < 16 then
+                danger += (16 - d) * 4
+            end
+        end
+        -- Penalize if blocked by wall from enemy or far from current position
+        local blocked = workspace:Raycast(enemyPos + Vector3.new(0, 2, 0), (candidate - enemyPos).Unit * standoff, rayParams)
+        if blocked then danger += 120 end
+        danger += (candidate - rootPos).Magnitude * 0.25
+        if danger < bestScore then
+            bestScore = danger
+            bestPos = candidate
+        end
+    end
+    return bestPos
+end
+
+local function dumpValue(val, depth, seen)
+    depth = depth or 0
+    seen = seen or {}
+    if type(val) ~= "table" then
+        return tostring(val)
+    end
+    if seen[val] or depth > 5 then
+        return "{...}"
+    end
+    seen[val] = true
+    local indent = string.rep("  ", depth + 1)
+    local closeIndent = string.rep("  ", depth)
+    local lines = {}
+    for k, v in pairs(val) do
+        table.insert(lines, string.format("%s%s = %s", indent, tostring(k), dumpValue(v, depth + 1, seen)))
+    end
+    seen[val] = nil
+    if #lines == 0 then return "{}" end
+    return "{\n" .. table.concat(lines, "\n") .. "\n" .. closeIndent .. "}"
+end
+
+-- Rayfield Window & Tabs
+local Window = Rayfield:CreateWindow({
+    Name = "Game Suite",
+    LoadingTitle = "Game Suite",
+    LoadingSubtitle = "Combat & Avoidance",
+    ConfigurationSaving = { Enabled = false },
+    KeySystem = false,
+})
+
+local CombatTab = Window:CreateTab("Combat", 4483362458)
+local AvoidTab = Window:CreateTab("Avoidance & Farm", 4483362458)
+local UpgradeTab = Window:CreateTab("Upgrades & Round", 4483362458)
+local MiscTab = Window:CreateTab("Misc", 4483362458)
+local ToolsTab = Window:CreateTab("Tools & Recon", 4483362458)
+
+ToolsTab:CreateButton({
+    Name = "Launch RemoteSpy (RightShift)",
+    Callback = function()
+        task.spawn(modules.remote_spy)
+    end,
+})
+ToolsTab:CreateButton({
+    Name = "Launch Game Inspector (RightShift)",
+    Callback = function()
+        task.spawn(modules.game_inspector)
+    end,
+})
+ToolsTab:CreateButton({
+    Name = "Run Vuln Auditor (Copy Report)",
+    Callback = function()
+        task.spawn(function()
+            modules.vuln_auditor()
+            Rayfield:Notify({
+                Title = "Vuln Auditor",
+                Content = "Audit complete. Report copied to clipboard.",
+                Duration = 3,
+            })
+        end)
+    end,
+})
+ToolsTab:CreateButton({
+    Name = "Re-init ReconDB Bridge (127.0.0.1:8765)",
+    Callback = function()
+        modules.db_bridge()
+        Rayfield:Notify({
+            Title = "ReconDB",
+            Content = "getgenv().ReconDB initialized.",
+            Duration = 3,
+        })
+    end,
+})
+
+-- Combat Tab
+CombatTab:CreateToggle({
+    Name = "Kill Aura (Multi-Target M1)",
+    CurrentValue = false,
+    Callback = function(v) state.KillAura = v end,
+})
+CombatTab:CreateToggle({
+    Name = "Auto M1 (Single Nearest)",
+    CurrentValue = false,
+    Callback = function(v) state.AutoM1 = v end,
+})
+CombatTab:CreateToggle({
+    Name = "Auto Ability 1",
+    CurrentValue = false,
+    Callback = function(v) state.AutoAbility1 = v end,
+})
+CombatTab:CreateToggle({
+    Name = "Auto Ability 2 (+Release)",
+    CurrentValue = false,
+    Callback = function(v) state.AutoAbility2 = v end,
+})
+CombatTab:CreateToggle({
+    Name = "Auto Ability 3",
+    CurrentValue = false,
+    Callback = function(v) state.AutoAbility3 = v end,
+})
+CombatTab:CreateToggle({
+    Name = "Remote Snipe (Any Range Abilities)",
+    CurrentValue = false,
+    Callback = function(v) state.RemoteSnipe = v end,
+})
+CombatTab:CreateToggle({
+    Name = "No Busy / CastSlow Patch",
+    CurrentValue = false,
+    Callback = function(v)
+        state.NoClientLock = v
+        if v then
+            local abCfg = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("AbilityConfig")
+            if abCfg then
+                local ok, tbl = pcall(require, abCfg)
+                if ok and type(tbl) == "table" then
+                    for _, entry in pairs(tbl) do
+                        if type(entry) == "table" then
+                            if entry.Busy ~= nil then entry.Busy = 0 end
+                            if entry.Windup ~= nil then entry.Windup = 0 end
+                            if entry.CastSlow ~= nil then entry.CastSlow = 0 end
+                        end
+                    end
+                end
+            end
+        end
+    end,
+})
+CombatTab:CreateSlider({
+    Name = "Attack Range",
+    Range = { 20, 120 },
+    Increment = 5,
+    CurrentValue = config.AttackRange,
+    Callback = function(v) config.AttackRange = v end,
+})
+
+-- Avoidance & Farm Tab
+AvoidTab:CreateToggle({
+    Name = "Safe Kite Farm (Server-Safe MoveTo)",
+    CurrentValue = false,
+    Callback = function(v)
+        state.SafeHover = v
+        local _, hum = getCharacterRoot()
+        if hum and not v and not state.KiteOrbit then
+            hum.AutoRotate = true
+        end
+    end,
+})
+AvoidTab:CreateSlider({
+    Name = "Safe Standoff Distance (Studs)",
+    Range = { 10, 55 },
+    Increment = 1,
+    CurrentValue = config.HoverStandoff,
+    Callback = function(v) config.HoverStandoff = v end,
+})
+AvoidTab:CreateToggle({
+    Name = "Kite Orbit (Circle Target via MoveTo)",
+    CurrentValue = false,
+    Callback = function(v) state.KiteOrbit = v end,
+})
+AvoidTab:CreateSlider({
+    Name = "Orbit Radius",
+    Range = { 10, 35 },
+    Increment = 1,
+    CurrentValue = config.OrbitRadius,
+    Callback = function(v) config.OrbitRadius = v end,
+})
+AvoidTab:CreateToggle({
+    Name = "Auto Dodge (Dash Away < 12 Studs)",
+    CurrentValue = false,
+    Callback = function(v) state.AutoDodge = v end,
+})
+
+-- Upgrades & Round Tab
+UpgradeTab:CreateToggle({
+    Name = "Auto Skip Rounds",
+    CurrentValue = false,
+    Callback = function(v)
+        state.AutoSkip = v
+        if v then
+            RoundRemote:FireServer("AutoSkip", true)
+        end
+    end,
+})
+UpgradeTab:CreateToggle({
+    Name = "Auto Buy & Pick Upgrade",
+    CurrentValue = false,
+    Callback = function(v) state.AutoUpgrade = v end,
+})
+UpgradeTab:CreateButton({
+    Name = "Copy All Upgrades Info (Clipboard)",
+    Callback = function()
+        local mod = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UpgradeConfig")
+        if mod then
+            local ok, data = pcall(require, mod)
+            if ok and type(data) == "table" then
+                setclipboard("=== UpgradeConfig ===\n" .. dumpValue(data, 0, {}))
+                Rayfield:Notify({
+                    Title = "Upgrades Copied",
+                    Content = "Full UpgradeConfig dumped to clipboard.",
+                    Duration = 3,
+                })
+            end
+        end
+    end,
+})
+
+-- Misc Tab
+MiscTab:CreateToggle({
+    Name = "Speed Boost",
+    CurrentValue = false,
+    Callback = function(v)
+        state.SpeedBoost = v
+        local _, hum = getCharacterRoot()
+        if hum and not v then
+            hum.WalkSpeed = 16
+        end
+    end,
+})
+MiscTab:CreateSlider({
+    Name = "WalkSpeed",
+    Range = { 16, 80 },
+    Increment = 2,
+    CurrentValue = config.WalkSpeed,
+    Callback = function(v) config.WalkSpeed = v end,
+})
+MiscTab:CreateToggle({
+    Name = "2D Enemy Overlay",
+    CurrentValue = false,
+    Callback = function(v) state.EnemyOverlay = v end,
+})
+
+-- Combat & Ability Loops
+task.spawn(function()
+    while not unloaded do
+        if state.KillAura then
+            pcall(function()
+                local root = getCharacterRoot()
+                if not root then return end
+                for _, enemy in ipairs(EnemiesFolder:GetChildren()) do
+                    if isEnemyAlive(enemy) then
+                        local part = getEnemyPart(enemy)
+                        if part and (part.Position - root.Position).Magnitude <= config.AttackRange then
+                            local delta = part.Position - root.Position
+                            local flat = Vector3.new(delta.X, 0, delta.Z)
+                            local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
+                            CombatRemote:FireServer("M1", dir)
+                        end
+                    end
+                end
+            end)
+            task.wait(config.KillAuraDelay)
+        elseif state.AutoM1 then
+            pcall(function()
+                local _, _, dir = getNearestEnemy(config.AttackRange)
+                if dir then
+                    CombatRemote:FireServer("M1", dir)
+                end
+            end)
+            task.wait(config.M1Delay)
+        else
+            task.wait(0.1)
+        end
+    end
+end)
+
+task.spawn(function()
+    while not unloaded do
+        if state.AutoAbility1 or state.AutoAbility2 or state.AutoAbility3 then
+            pcall(function()
+                local range = state.RemoteSnipe and config.FarmRange or config.AttackRange
+                local _, _, dir, pos = getBestClusterTarget(range)
+                if dir and pos then
+                    if state.AutoAbility1 then
+                        CombatRemote:FireServer("Ability", 1, dir, pos)
+                    end
+                    if state.AutoAbility2 then
+                        CombatRemote:FireServer("Ability", 2, dir, pos)
+                        task.delay(0.15, function()
+                            if not unloaded then
+                                CombatRemote:FireServer("Release", 2)
+                            end
+                        end)
+                    end
+                    if state.AutoAbility3 then
+                        CombatRemote:FireServer("Ability", 3, dir, pos)
+                    end
+                end
+            end)
+        end
+        task.wait(config.AbilityDelay)
+    end
+end)
+
+-- Round & Cap-Aware Upgrade Loop
+local pickedUpgradeCounts = {}
+local upgradeCaps = {}
+task.spawn(function()
+    local mod = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UpgradeConfig")
+    if mod then
+        local ok, data = pcall(require, mod)
+        if ok and type(data) == "table" and type(data.Upgrades) == "table" then
+            for id, info in pairs(data.Upgrades) do
+                if type(info) == "table" and type(info.Cap) == "number" then
+                    upgradeCaps[id] = info.Cap
+                end
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    while not unloaded do
+        if state.AutoSkip then
+            pcall(function()
+                RoundRemote:FireServer("Skip")
+            end)
+        end
+        if state.AutoUpgrade then
+            pcall(function()
+                local res = UpgradeRemote:InvokeServer("Buy")
+                local chosen = nil
+                if type(res) == "table" then
+                    local available = {}
+                    for _, v in pairs(res) do
+                        local id = type(v) == "table" and (v.Id or v.Name or v.id) or tostring(v)
+                        if id then available[id] = true end
+                    end
+                    for _, pref in ipairs(config.UpgradePriority) do
+                        local cap = upgradeCaps[pref] or math.huge
+                        if available[pref] and (pickedUpgradeCounts[pref] or 0) < cap then
+                            chosen = pref
+                            break
+                        end
+                    end
+                end
+                if not chosen then
+                    for _, pref in ipairs(config.UpgradePriority) do
+                        local cap = upgradeCaps[pref] or math.huge
+                        if (pickedUpgradeCounts[pref] or 0) < cap then
+                            chosen = pref
+                            break
+                        end
+                    end
+                end
+                if chosen then
+                    local okPick = UpgradeRemote:InvokeServer("Pick", chosen)
+                    if okPick ~= false then
+                        pickedUpgradeCounts[chosen] = (pickedUpgradeCounts[chosen] or 0) + 1
+                    end
+                end
+            end)
+        end
+        task.wait(config.UpgradeDelay)
+    end
+end)
+
+-- Obstacle-aware steering helper
+local steerAngles = { 0, 35, -35, 70, -70, 110, -110, 145, -145 }
+local function moveWithAvoidance(root, hum, desiredPos)
+    local delta = desiredPos - root.Position
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    if flat.Magnitude < 1.5 then return end
+
+    local baseDir = flat.Unit
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, EnemiesFolder }
+
+    local chosenDir = baseDir
+    for _, deg in ipairs(steerAngles) do
+        local rad = math.rad(deg)
+        local testDir = (CFrame.Angles(0, rad, 0) * baseDir)
+        local hit = workspace:Raycast(root.Position, testDir * 7, rayParams)
+        if not hit then
+            chosenDir = testDir
+            break
+        end
+    end
+
+    hum:MoveTo(root.Position + chosenDir * math.min(flat.Magnitude, 14))
+    if root.AssemblyLinearVelocity.Magnitude < 1.5 then
+        hum.Jump = true
+    end
+end
+
+-- Heartbeat: Avoidance (Safe Kite / Orbit / Auto Dodge) & Speed Lock
+local hbConn = RunService.Heartbeat:Connect(function(dt)
+    if unloaded then return end
+    local root, hum = getCharacterRoot()
+    if not root or not hum then return end
+
+    if state.SpeedBoost and hum.WalkSpeed ~= config.WalkSpeed then
+        hum.WalkSpeed = config.WalkSpeed
+    end
+
+    local hpRatio = (hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or 1
+    local effectiveStandoff = config.HoverStandoff + (hpRatio < 0.5 and 8 or 0)
+    local effectiveDodgeRadius = (hpRatio < 0.5) and 16 or 12
+
+    if state.SafeHover then
+        local _, _, dir, pos, dist = getNearestEnemy(config.FarmRange)
+        if dir and pos and dist then
+            hum.AutoRotate = false
+            local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
+            if (lookAt - root.Position).Magnitude > 0.1 then
+                root.CFrame = CFrame.lookAt(root.Position, lookAt)
+            end
+
+            if state.KiteOrbit then
+                orbitAngle = (orbitAngle + dt * config.OrbitSpeed) % (math.pi * 2)
+                local targetPos = pos + Vector3.new(math.cos(orbitAngle) * effectiveStandoff, 0, math.sin(orbitAngle) * effectiveStandoff)
+                moveWithAvoidance(root, hum, targetPos)
+            elseif math.abs(dist - effectiveStandoff) > 3 then
+                local safePos = getSafestStandoffPos(root.Position, pos, effectiveStandoff)
+                moveWithAvoidance(root, hum, safePos)
+            end
+        end
+    elseif state.KiteOrbit then
+        local _, _, _, pos = getNearestEnemy(config.FarmRange)
+        if pos then
+            hum.AutoRotate = false
+            local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
+            if (lookAt - root.Position).Magnitude > 0.1 then
+                root.CFrame = CFrame.lookAt(root.Position, lookAt)
+            end
+
+            orbitAngle = (orbitAngle + dt * config.OrbitSpeed) % (math.pi * 2)
+            local targetPos = pos + Vector3.new(math.cos(orbitAngle) * config.OrbitRadius, 0, math.sin(orbitAngle) * config.OrbitRadius)
+            moveWithAvoidance(root, hum, targetPos)
+        end
+    else
+        hum.AutoRotate = true
+    end
+
+    if state.AutoDodge then
+        local _, _, dir, _, dist = getNearestEnemy(effectiveDodgeRadius)
+        if dir and dist and (os.clock() - lastDodge) > 0.65 then
+            lastDodge = os.clock()
+            CombatRemote:FireServer("Dash", -dir)
+        end
+    end
+end)
+
+-- 2D Enemy Overlay (Drawing API)
+local hasDrawing = pcall(function()
+    local t = Drawing.new("Text")
+    t:Remove()
+end)
+
+local drawings = {}
+local function clearDrawings()
+    for _, d in pairs(drawings) do
+        pcall(function() d:Remove() end)
+    end
+    drawings = {}
+end
+
+local renderConn
+if hasDrawing then
+    renderConn = RunService.RenderStepped:Connect(function()
+        if unloaded or not state.EnemyOverlay then
+            if next(drawings) ~= nil then
+                clearDrawings()
+            end
+            return
+        end
+
+        local cam = workspace.CurrentCamera
+        local root = getCharacterRoot()
+        if not cam then return end
+
+        local seen = {}
+        for _, enemy in ipairs(EnemiesFolder:GetChildren()) do
+            if isEnemyAlive(enemy) then
+                local part = getEnemyPart(enemy)
+                if part then
+                    seen[enemy] = true
+                    local label = drawings[enemy]
+                    if not label then
+                        label = Drawing.new("Text")
+                        label.Size = 14
+                        label.Center = true
+                        label.Outline = true
+                        label.Color = Color3.fromRGB(255, 195, 80)
+                        drawings[enemy] = label
+                    end
+                    local screenPos, onScreen = cam:WorldToViewportPoint(part.Position + Vector3.new(0, 3, 0))
+                    if onScreen and screenPos.Z > 0 then
+                        local dist = root and math.floor((part.Position - root.Position).Magnitude) or 0
+                        label.Position = Vector2.new(screenPos.X, screenPos.Y)
+                        label.Text = string.format("%s [%dm]", enemy.Name, dist)
+                        label.Visible = true
+                    else
+                        label.Visible = false
+                    end
+                end
+            end
+        end
+
+        for enemy, label in pairs(drawings) do
+            if not seen[enemy] then
+                pcall(function() label:Remove() end)
+                drawings[enemy] = nil
+            end
+        end
+    end)
+end
+
+-- Unload
+local function unload()
+    if unloaded then return end
+    unloaded = true
+    if getgenv and getgenv()._RemoteSpyUnload then pcall(getgenv()._RemoteSpyUnload) end
+    if getgenv and getgenv()._GameInspectorUnload then pcall(getgenv()._GameInspectorUnload) end
+    if hbConn then hbConn:Disconnect() end
+    if renderConn then renderConn:Disconnect() end
+    clearDrawings()
+    local _, hum = getCharacterRoot()
+    if hum then
+        hum.WalkSpeed = 16
+        hum.PlatformStand = false
+    end
+    pcall(function() Rayfield:Destroy() end)
+    if getgenv then getgenv()._GameSuiteUnload = nil end
+end
+
+if getgenv then getgenv()._GameSuiteUnload = unload end
+
+MiscTab:CreateButton({
+    Name = "Unload Script",
+    Callback = unload,
+})
+end
