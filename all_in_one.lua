@@ -1,10 +1,8 @@
 -- c:\Users\Earl\OneDrive\Documents\agjb\all_in_one.lua
--- Modular Multi-Game Hub (Auto-Detect Game + Home/Universal Recon Fallback)
+-- Modular Multi-Game Hub (Auto-Detect Game + 3-Tab UX + Unified Avoidance/Farm Modes)
 -- Supported Games:
 --   [10761799890] [UPD] Anime Zombie Arena
 --   [10774906753] Anime Zombie Survival
--- Unsupported Games:
---   Shows Home + Tools & Recon (with Universal Recon Kit, RemoteSpy, Game Inspector)
 -- GitHub one-liner:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()
 
@@ -1952,6 +1950,82 @@ function modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, desire
     end
 end
 
+-- Unified Avoidance & Farm controller (Off | Safe Kite | Safe Orbit | Hover Fly | Teleport Behind)
+function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, runtime)
+    local mode = opts.FarmMode or "Off"
+    if mode == "Off" or not folder then
+        hum.AutoRotate = true
+        return
+    end
+
+    local _, part, dir, pos, dist = modules.shared.getNearestEntity(localPlayer, folder, opts.FarmRange or 2000)
+    if not part or not pos then
+        hum.AutoRotate = true
+        return
+    end
+
+    local hpRatio = (hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or 1
+    local standoff = (opts.Standoff or 20) + (hpRatio < 0.5 and 6 or 0)
+
+    if mode == "Safe Kite" then
+        hum.AutoRotate = false
+        local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
+        if (lookAt - root.Position).Magnitude > 0.1 then
+            root.CFrame = CFrame.lookAt(root.Position, lookAt)
+        end
+        if math.abs(dist - standoff) > 3 then
+            local safePos = modules.shared.getSafestStandoffPos(localPlayer, folder, root.Position, pos, standoff)
+            modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, safePos)
+        end
+    elseif mode == "Safe Orbit" then
+        hum.AutoRotate = false
+        local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
+        if (lookAt - root.Position).Magnitude > 0.1 then
+            root.CFrame = CFrame.lookAt(root.Position, lookAt)
+        end
+        runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 3.2)) % (math.pi * 2)
+        local targetPos = pos + Vector3.new(math.cos(runtime.orbitAngle) * standoff, 0, math.sin(runtime.orbitAngle) * standoff)
+        modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, targetPos)
+    elseif mode == "Hover Fly" then
+        hum.AutoRotate = false
+        runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 2.0)) % (math.pi * 2)
+        local hoverOffset = Vector3.new(math.cos(runtime.orbitAngle) * math.min(standoff, 10), opts.HoverHeight or 16, math.sin(runtime.orbitAngle) * math.min(standoff, 10))
+        local hoverPos = pos + hoverOffset
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.lookAt(hoverPos, pos)
+    elseif mode == "Teleport Behind" then
+        hum.AutoRotate = false
+        local backDir = -part.CFrame.LookVector
+        local flatBack = Vector3.new(backDir.X, 0, backDir.Z)
+        if flatBack.Magnitude < 0.01 then flatBack = -dir end
+        local tpPos = pos + flatBack.Unit * math.min(standoff, 8) + Vector3.new(0, 1.5, 0)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.lookAt(tpPos, Vector3.new(pos.X, tpPos.Y, pos.Z))
+    end
+end
+
+function modules.shared.attachAvoidanceUI(Tab, opts, LocalPlayer)
+    Tab:CreateSection("Avoidance & Farm")
+    Tab:CreateDropdown({
+        Name = "Farm Mode",
+        Options = { "Off", "Safe Kite", "Safe Orbit", "Hover Fly", "Teleport Behind" },
+        CurrentOption = { opts.FarmMode or "Off" },
+        MultipleOptions = false,
+        Callback = function(selected)
+            local val = type(selected) == "table" and selected[1] or selected
+            opts.FarmMode = val or "Off"
+            if opts.FarmMode == "Off" then
+                local _, hum = modules.shared.getCharacterRoot(LocalPlayer)
+                if hum then hum.AutoRotate = true end
+            end
+        end,
+    })
+    Tab:CreateSlider({ Name = "Standoff / Orbit Distance", Range = { 6, 55 }, Increment = 1, CurrentValue = opts.Standoff, Callback = function(v) opts.Standoff = v end })
+    Tab:CreateSlider({ Name = "Hover Fly Height", Range = { 6, 40 }, Increment = 1, CurrentValue = opts.HoverHeight, Callback = function(v) opts.HoverHeight = v end })
+    Tab:CreateSlider({ Name = "Orbit Speed", Range = { 1, 8 }, Increment = 0.2, CurrentValue = opts.OrbitSpeed, Callback = function(v) opts.OrbitSpeed = v end })
+    Tab:CreateToggle({ Name = "Auto Dash / Dodge (< 12 Studs)", CurrentValue = false, Callback = function(v) opts.AutoDodge = v end })
+end
+
 function modules.shared.dumpValue(val, depth, seen)
     depth = depth or 0
     seen = seen or {}
@@ -2034,7 +2108,8 @@ function modules.shared.createOverlay(runService, localPlayer, getFolderFn, isUn
 end
 
 modules.games[10761799890] = function(ctx)
-    local Window = ctx.Window
+    local MainTab = ctx.MainTab
+    local PlayerTab = ctx.PlayerTab
     local Rayfield = ctx.Rayfield
     local LocalPlayer = ctx.LocalPlayer
     local ReplicatedStorage = ctx.ReplicatedStorage
@@ -2052,14 +2127,11 @@ modules.games[10761799890] = function(ctx)
         KillAura = false, AutoM1 = false,
         AutoAbility1 = false, AutoAbility2 = false, AutoAbility3 = false,
         RemoteSnipe = false, NoClientLock = false,
-        SafeHover = false, KiteOrbit = false, AutoDodge = false,
         AutoSkip = false, AutoUpgrade = false,
-        SpeedBoost = false, EnemyOverlay = false,
     }
     local config = {
-        AttackRange = 60, FarmRange = 2000, HoverStandoff = 26,
-        OrbitRadius = 22, OrbitSpeed = 3.5, M1Delay = 0.08,
-        KillAuraDelay = 0.06, AbilityDelay = 0.45, UpgradeDelay = 1.2, WalkSpeed = 36,
+        AttackRange = 60, FarmRange = 2000, M1Delay = 0.08,
+        KillAuraDelay = 0.06, AbilityDelay = 0.45, UpgradeDelay = 1.2,
         UpgradePriority = {
             "Executioner", "Limitless", "Vampiric", "SpiritOrbs", "Frostbite",
             "Sharpness", "Potency", "QuickHands", "Focus", "PerfectFlash",
@@ -2068,20 +2140,17 @@ modules.games[10761799890] = function(ctx)
             "DashStrike", "Infliction", "Drifter", "UnitPower", "UnitToughness", "Healer",
         },
     }
-    local orbitAngle, lastDodge = 0, 0
+    local avoidOpts = { FarmMode = "Off", FarmRange = 2000, Standoff = 24, HoverHeight = 16, OrbitSpeed = 3.2, AutoDodge = false }
+    local runtime = { orbitAngle = 0, lastDodge = 0 }
 
-    local CombatTab = Window:CreateTab("Combat", 4483362458)
-    local AvoidTab = Window:CreateTab("Avoidance & Farm", 4483362458)
-    local UpgradeTab = Window:CreateTab("Upgrades & Round", 4483362458)
-    local MiscTab = Window:CreateTab("Misc", 4483362458)
-
-    CombatTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Callback = function(v) state.KillAura = v end })
-    CombatTab:CreateToggle({ Name = "Auto M1 (Single Nearest)", CurrentValue = false, Callback = function(v) state.AutoM1 = v end })
-    CombatTab:CreateToggle({ Name = "Auto Ability 1", CurrentValue = false, Callback = function(v) state.AutoAbility1 = v end })
-    CombatTab:CreateToggle({ Name = "Auto Ability 2 (+Release)", CurrentValue = false, Callback = function(v) state.AutoAbility2 = v end })
-    CombatTab:CreateToggle({ Name = "Auto Ability 3", CurrentValue = false, Callback = function(v) state.AutoAbility3 = v end })
-    CombatTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Callback = function(v) state.RemoteSnipe = v end })
-    CombatTab:CreateToggle({
+    MainTab:CreateSection("Combat")
+    MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Callback = function(v) state.KillAura = v end })
+    MainTab:CreateToggle({ Name = "Auto M1 (Single Nearest)", CurrentValue = false, Callback = function(v) state.AutoM1 = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability 1", CurrentValue = false, Callback = function(v) state.AutoAbility1 = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability 2 (+Release)", CurrentValue = false, Callback = function(v) state.AutoAbility2 = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability 3", CurrentValue = false, Callback = function(v) state.AutoAbility3 = v end })
+    MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Callback = function(v) state.RemoteSnipe = v end })
+    MainTab:CreateToggle({
         Name = "No Busy / CastSlow Patch",
         CurrentValue = false,
         Callback = function(v)
@@ -2103,23 +2172,12 @@ modules.games[10761799890] = function(ctx)
             end
         end,
     })
-    CombatTab:CreateSlider({ Name = "Attack Range", Range = { 20, 120 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
+    MainTab:CreateSlider({ Name = "Attack Range", Range = { 20, 120 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
 
-    AvoidTab:CreateToggle({
-        Name = "Safe Kite Farm (Server-Safe MoveTo)",
-        CurrentValue = false,
-        Callback = function(v)
-            state.SafeHover = v
-            local _, hum = S.getCharacterRoot(LocalPlayer)
-            if hum and not v and not state.KiteOrbit then hum.AutoRotate = true end
-        end,
-    })
-    AvoidTab:CreateSlider({ Name = "Safe Standoff Distance (Studs)", Range = { 10, 55 }, Increment = 1, CurrentValue = config.HoverStandoff, Callback = function(v) config.HoverStandoff = v end })
-    AvoidTab:CreateToggle({ Name = "Kite Orbit (Circle Target via MoveTo)", CurrentValue = false, Callback = function(v) state.KiteOrbit = v end })
-    AvoidTab:CreateSlider({ Name = "Orbit Radius", Range = { 10, 35 }, Increment = 1, CurrentValue = config.OrbitRadius, Callback = function(v) config.OrbitRadius = v end })
-    AvoidTab:CreateToggle({ Name = "Auto Dodge (Dash Away < 12 Studs)", CurrentValue = false, Callback = function(v) state.AutoDodge = v end })
+    S.attachAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
 
-    UpgradeTab:CreateToggle({
+    MainTab:CreateSection("Upgrades & Round")
+    MainTab:CreateToggle({
         Name = "Auto Skip Rounds",
         CurrentValue = false,
         Callback = function(v)
@@ -2127,8 +2185,8 @@ modules.games[10761799890] = function(ctx)
             if v and RoundRemote then RoundRemote:FireServer("AutoSkip", true) end
         end,
     })
-    UpgradeTab:CreateToggle({ Name = "Auto Buy & Pick Upgrade", CurrentValue = false, Callback = function(v) state.AutoUpgrade = v end })
-    UpgradeTab:CreateButton({
+    MainTab:CreateToggle({ Name = "Auto Buy & Pick Upgrade", CurrentValue = false, Callback = function(v) state.AutoUpgrade = v end })
+    MainTab:CreateButton({
         Name = "Copy All Upgrades Info (Clipboard)",
         Callback = function()
             local mod = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UpgradeConfig")
@@ -2142,25 +2200,18 @@ modules.games[10761799890] = function(ctx)
         end,
     })
 
-    MiscTab:CreateToggle({
-        Name = "Speed Boost",
-        CurrentValue = false,
-        Callback = function(v)
-            state.SpeedBoost = v
-            local _, hum = S.getCharacterRoot(LocalPlayer)
-            if hum and not v then hum.WalkSpeed = 16 end
-        end,
-    })
-    MiscTab:CreateSlider({ Name = "WalkSpeed", Range = { 16, 80 }, Increment = 2, CurrentValue = config.WalkSpeed, Callback = function(v) config.WalkSpeed = v end })
-    MiscTab:CreateToggle({ Name = "2D Enemy Overlay", CurrentValue = false, Callback = function(v) state.EnemyOverlay = v end })
+    PlayerTab:CreateSection("Visuals")
+    local overlayEnabled = false
+    PlayerTab:CreateToggle({ Name = "2D Enemy Overlay", CurrentValue = false, Callback = function(v) overlayEnabled = v end })
 
     task.spawn(function()
         while not ctx.isUnloaded() do
-            if state.KillAura and CombatRemote and EnemiesFolder then
+            local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
+            if state.KillAura and CombatRemote and folder then
                 pcall(function()
                     local root = S.getCharacterRoot(LocalPlayer)
                     if not root then return end
-                    for _, enemy in ipairs(EnemiesFolder:GetChildren()) do
+                    for _, enemy in ipairs(folder:GetChildren()) do
                         if S.isEntityAlive(enemy) then
                             local part = S.getEntityPart(enemy)
                             if part and (part.Position - root.Position).Magnitude <= config.AttackRange then
@@ -2173,9 +2224,9 @@ modules.games[10761799890] = function(ctx)
                     end
                 end)
                 task.wait(config.KillAuraDelay)
-            elseif state.AutoM1 and CombatRemote and EnemiesFolder then
+            elseif state.AutoM1 and CombatRemote and folder then
                 pcall(function()
-                    local _, _, dir = S.getNearestEntity(LocalPlayer, EnemiesFolder, config.AttackRange)
+                    local _, _, dir = S.getNearestEntity(LocalPlayer, folder, config.AttackRange)
                     if dir then CombatRemote:FireServer("M1", dir) end
                 end)
                 task.wait(config.M1Delay)
@@ -2187,10 +2238,11 @@ modules.games[10761799890] = function(ctx)
 
     task.spawn(function()
         while not ctx.isUnloaded() do
-            if (state.AutoAbility1 or state.AutoAbility2 or state.AutoAbility3) and CombatRemote and EnemiesFolder then
+            local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
+            if (state.AutoAbility1 or state.AutoAbility2 or state.AutoAbility3) and CombatRemote and folder then
                 pcall(function()
                     local range = state.RemoteSnipe and config.FarmRange or config.AttackRange
-                    local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, EnemiesFolder, range)
+                    local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, folder, range)
                     if dir and pos then
                         if state.AutoAbility1 then CombatRemote:FireServer("Ability", 1, dir, pos) end
                         if state.AutoAbility2 then
@@ -2259,42 +2311,13 @@ modules.games[10761799890] = function(ctx)
         if ctx.isUnloaded() then return end
         local root, hum = S.getCharacterRoot(LocalPlayer)
         if not root or not hum then return end
-        if state.SpeedBoost and hum.WalkSpeed ~= config.WalkSpeed then hum.WalkSpeed = config.WalkSpeed end
+        local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
+        S.stepAvoidance(LocalPlayer, folder, root, hum, dt, avoidOpts, runtime)
 
-        local hpRatio = (hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or 1
-        local effectiveStandoff = config.HoverStandoff + (hpRatio < 0.5 and 8 or 0)
-        local effectiveDodgeRadius = (hpRatio < 0.5) and 16 or 12
-
-        if state.SafeHover and EnemiesFolder then
-            local _, _, dir, pos, dist = S.getNearestEntity(LocalPlayer, EnemiesFolder, config.FarmRange)
-            if dir and pos and dist then
-                hum.AutoRotate = false
-                local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
-                if (lookAt - root.Position).Magnitude > 0.1 then root.CFrame = CFrame.lookAt(root.Position, lookAt) end
-                if state.KiteOrbit then
-                    orbitAngle = (orbitAngle + dt * config.OrbitSpeed) % (math.pi * 2)
-                    S.moveWithAvoidance(LocalPlayer, EnemiesFolder, root, hum, pos + Vector3.new(math.cos(orbitAngle) * effectiveStandoff, 0, math.sin(orbitAngle) * effectiveStandoff))
-                elseif math.abs(dist - effectiveStandoff) > 3 then
-                    S.moveWithAvoidance(LocalPlayer, EnemiesFolder, root, hum, S.getSafestStandoffPos(LocalPlayer, EnemiesFolder, root.Position, pos, effectiveStandoff))
-                end
-            end
-        elseif state.KiteOrbit and EnemiesFolder then
-            local _, _, _, pos = S.getNearestEntity(LocalPlayer, EnemiesFolder, config.FarmRange)
-            if pos then
-                hum.AutoRotate = false
-                local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
-                if (lookAt - root.Position).Magnitude > 0.1 then root.CFrame = CFrame.lookAt(root.Position, lookAt) end
-                orbitAngle = (orbitAngle + dt * config.OrbitSpeed) % (math.pi * 2)
-                S.moveWithAvoidance(LocalPlayer, EnemiesFolder, root, hum, pos + Vector3.new(math.cos(orbitAngle) * config.OrbitRadius, 0, math.sin(orbitAngle) * config.OrbitRadius))
-            end
-        else
-            hum.AutoRotate = true
-        end
-
-        if state.AutoDodge and CombatRemote and EnemiesFolder then
-            local _, _, dir, _, dist = S.getNearestEntity(LocalPlayer, EnemiesFolder, effectiveDodgeRadius)
-            if dir and dist and (os.clock() - lastDodge) > 0.65 then
-                lastDodge = os.clock()
+        if avoidOpts.AutoDodge and CombatRemote and folder then
+            local _, _, dir, _, dist = S.getNearestEntity(LocalPlayer, folder, 12)
+            if dir and dist and (os.clock() - runtime.lastDodge) > 0.65 then
+                runtime.lastDodge = os.clock()
                 CombatRemote:FireServer("Dash", -dir)
             end
         end
@@ -2302,9 +2325,9 @@ modules.games[10761799890] = function(ctx)
 
     local renderConn, clearDrawings = S.createOverlay(
         RunService, LocalPlayer,
-        function() return EnemiesFolder end,
+        function() return workspace:FindFirstChild("Enemies") or EnemiesFolder end,
         ctx.isUnloaded,
-        function() return state.EnemyOverlay end
+        function() return overlayEnabled end
     )
 
     ctx.registerCleanup(function()
@@ -2312,12 +2335,13 @@ modules.games[10761799890] = function(ctx)
         if renderConn then renderConn:Disconnect() end
         clearDrawings()
         local _, hum = S.getCharacterRoot(LocalPlayer)
-        if hum then hum.WalkSpeed = 16; hum.AutoRotate = true end
+        if hum then hum.AutoRotate = true end
     end)
 end
 
 modules.games[10774906753] = function(ctx)
-    local Window = ctx.Window
+    local MainTab = ctx.MainTab
+    local PlayerTab = ctx.PlayerTab
     local LocalPlayer = ctx.LocalPlayer
     local ReplicatedStorage = ctx.ReplicatedStorage
     local RunService = ctx.RunService
@@ -2336,41 +2360,22 @@ modules.games[10774906753] = function(ctx)
 
     local state = {
         AutoPunch = false, AutoHit = false, AutoAbility = false,
-        SafeKite = false, KiteOrbit = false, AutoDash = false,
         AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false,
-        SpeedBoost = false, ZombieOverlay = false,
     }
-    local config = {
-        AttackRange = 35, FarmRange = 2000, Standoff = 18,
-        OrbitRadius = 16, OrbitSpeed = 3.2, AttackDelay = 0.12,
-        AbilityDelay = 0.5, ShopDelay = 1.5, WalkSpeed = 32,
-    }
-    local orbitAngle, lastDash = 0, 0
+    local config = { AttackRange = 35, AttackDelay = 0.12, AbilityDelay = 0.5, ShopDelay = 1.5 }
+    local avoidOpts = { FarmMode = "Off", FarmRange = 2000, Standoff = 18, HoverHeight = 14, OrbitSpeed = 3.2, AutoDodge = false }
+    local runtime = { orbitAngle = 0, lastDash = 0 }
 
-    local CombatTab = Window:CreateTab("Combat", 4483362458)
-    local AvoidTab = Window:CreateTab("Avoidance & Farm", 4483362458)
-    local SurvivalTab = Window:CreateTab("Waves & Upgrades", 4483362458)
-    local MiscTab = Window:CreateTab("Misc", 4483362458)
+    MainTab:CreateSection("Combat")
+    MainTab:CreateToggle({ Name = "Auto Punch (Nearest Zombie)", CurrentValue = false, Callback = function(v) state.AutoPunch = v end })
+    MainTab:CreateToggle({ Name = "Auto Hit (Target Zombie)", CurrentValue = false, Callback = function(v) state.AutoHit = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability (Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoAbility = v end })
+    MainTab:CreateSlider({ Name = "Attack Range", Range = { 10, 100 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
 
-    CombatTab:CreateToggle({ Name = "Auto Punch (Nearest Zombie)", CurrentValue = false, Callback = function(v) state.AutoPunch = v end })
-    CombatTab:CreateToggle({ Name = "Auto Hit (Target Zombie)", CurrentValue = false, Callback = function(v) state.AutoHit = v end })
-    CombatTab:CreateToggle({ Name = "Auto Ability (Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoAbility = v end })
-    CombatTab:CreateSlider({ Name = "Attack Range", Range = { 10, 100 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
+    S.attachAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
 
-    AvoidTab:CreateToggle({
-        Name = "Safe Kite Farm",
-        CurrentValue = false,
-        Callback = function(v)
-            state.SafeKite = v
-            local _, hum = S.getCharacterRoot(LocalPlayer)
-            if hum and not v and not state.KiteOrbit then hum.AutoRotate = true end
-        end,
-    })
-    AvoidTab:CreateSlider({ Name = "Standoff Distance", Range = { 8, 45 }, Increment = 1, CurrentValue = config.Standoff, Callback = function(v) config.Standoff = v end })
-    AvoidTab:CreateToggle({ Name = "Kite Orbit", CurrentValue = false, Callback = function(v) state.KiteOrbit = v end })
-    AvoidTab:CreateToggle({ Name = "Auto Dash (< 10 Studs)", CurrentValue = false, Callback = function(v) state.AutoDash = v end })
-
-    SurvivalTab:CreateToggle({
+    MainTab:CreateSection("Waves & Upgrades")
+    MainTab:CreateToggle({
         Name = "Auto Skip / Skip Vote",
         CurrentValue = false,
         Callback = function(v)
@@ -2378,20 +2383,12 @@ modules.games[10774906753] = function(ctx)
             if v and AutoSkipRemote then pcall(function() AutoSkipRemote:FireServer(true) end) end
         end,
     })
-    SurvivalTab:CreateToggle({ Name = "Auto Buy Health", CurrentValue = false, Callback = function(v) state.AutoBuyHealth = v end })
-    SurvivalTab:CreateToggle({ Name = "Auto Buy Tier", CurrentValue = false, Callback = function(v) state.AutoBuyTier = v end })
+    MainTab:CreateToggle({ Name = "Auto Buy Health", CurrentValue = false, Callback = function(v) state.AutoBuyHealth = v end })
+    MainTab:CreateToggle({ Name = "Auto Buy Tier", CurrentValue = false, Callback = function(v) state.AutoBuyTier = v end })
 
-    MiscTab:CreateToggle({
-        Name = "Speed Boost",
-        CurrentValue = false,
-        Callback = function(v)
-            state.SpeedBoost = v
-            local _, hum = S.getCharacterRoot(LocalPlayer)
-            if hum and not v then hum.WalkSpeed = 16 end
-        end,
-    })
-    MiscTab:CreateSlider({ Name = "WalkSpeed", Range = { 16, 80 }, Increment = 2, CurrentValue = config.WalkSpeed, Callback = function(v) config.WalkSpeed = v end })
-    MiscTab:CreateToggle({ Name = "2D Zombie Overlay", CurrentValue = false, Callback = function(v) state.ZombieOverlay = v end })
+    PlayerTab:CreateSection("Visuals")
+    local overlayEnabled = false
+    PlayerTab:CreateToggle({ Name = "2D Zombie Overlay", CurrentValue = false, Callback = function(v) overlayEnabled = v end })
 
     task.spawn(function()
         while not ctx.isUnloaded() do
@@ -2443,41 +2440,13 @@ modules.games[10774906753] = function(ctx)
         if ctx.isUnloaded() then return end
         local root, hum = S.getCharacterRoot(LocalPlayer)
         if not root or not hum then return end
-        if state.SpeedBoost and hum.WalkSpeed ~= config.WalkSpeed then hum.WalkSpeed = config.WalkSpeed end
-
         local folder = workspace:FindFirstChild("Zombies") or ZombiesFolder
-        if not folder then return end
+        S.stepAvoidance(LocalPlayer, folder, root, hum, dt, avoidOpts, runtime)
 
-        if state.SafeKite then
-            local _, _, dir, pos, dist = S.getNearestEntity(LocalPlayer, folder, config.FarmRange)
-            if dir and pos and dist then
-                hum.AutoRotate = false
-                local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
-                if (lookAt - root.Position).Magnitude > 0.1 then root.CFrame = CFrame.lookAt(root.Position, lookAt) end
-                if state.KiteOrbit then
-                    orbitAngle = (orbitAngle + dt * config.OrbitSpeed) % (math.pi * 2)
-                    S.moveWithAvoidance(LocalPlayer, folder, root, hum, pos + Vector3.new(math.cos(orbitAngle) * config.Standoff, 0, math.sin(orbitAngle) * config.Standoff))
-                elseif math.abs(dist - config.Standoff) > 3 then
-                    S.moveWithAvoidance(LocalPlayer, folder, root, hum, S.getSafestStandoffPos(LocalPlayer, folder, root.Position, pos, config.Standoff))
-                end
-            end
-        elseif state.KiteOrbit then
-            local _, _, _, pos = S.getNearestEntity(LocalPlayer, folder, config.FarmRange)
-            if pos then
-                hum.AutoRotate = false
-                local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
-                if (lookAt - root.Position).Magnitude > 0.1 then root.CFrame = CFrame.lookAt(root.Position, lookAt) end
-                orbitAngle = (orbitAngle + dt * config.OrbitSpeed) % (math.pi * 2)
-                S.moveWithAvoidance(LocalPlayer, folder, root, hum, pos + Vector3.new(math.cos(orbitAngle) * config.OrbitRadius, 0, math.sin(orbitAngle) * config.OrbitRadius))
-            end
-        else
-            hum.AutoRotate = true
-        end
-
-        if state.AutoDash and DashRemote then
+        if avoidOpts.AutoDodge and DashRemote and folder then
             local _, _, dir, _, dist = S.getNearestEntity(LocalPlayer, folder, 10)
-            if dir and dist and (os.clock() - lastDash) > 0.7 then
-                lastDash = os.clock()
+            if dir and dist and (os.clock() - runtime.lastDash) > 0.7 then
+                runtime.lastDash = os.clock()
                 DashRemote:FireServer(-dir)
             end
         end
@@ -2487,7 +2456,7 @@ modules.games[10774906753] = function(ctx)
         RunService, LocalPlayer,
         function() return workspace:FindFirstChild("Zombies") or ZombiesFolder end,
         ctx.isUnloaded,
-        function() return state.ZombieOverlay end
+        function() return overlayEnabled end
     )
 
     ctx.registerCleanup(function()
@@ -2495,7 +2464,7 @@ modules.games[10774906753] = function(ctx)
         if renderConn then renderConn:Disconnect() end
         clearDrawings()
         local _, hum = S.getCharacterRoot(LocalPlayer)
-        if hum then hum.WalkSpeed = 16; hum.AutoRotate = true end
+        if hum then hum.AutoRotate = true end
     end)
 end
 
@@ -2508,6 +2477,7 @@ do
     local Players = cloneref(game:GetService("Players"))
     local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
     local RunService = cloneref(game:GetService("RunService"))
+    local UserInputService = cloneref(game:GetService("UserInputService"))
 
     local LocalPlayer = Players.LocalPlayer
     while not LocalPlayer do
@@ -2555,26 +2525,33 @@ do
         KeySystem = false,
     })
 
-    local HomeTab = Window:CreateTab("Home", 4483362458)
-    HomeTab:CreateParagraph({
-        Title = "Detected Game: " .. gameLabel,
-        Content = string.format("GameId: %d | PlaceId: %d\nStatus: %s",
-            game.GameId, game.PlaceId,
-            detected and "Supported (game modules loaded)" or "Not supported yet — use Universal Recon Kit below to map this game."),
-    })
-
-    if not detected then
-        HomeTab:CreateButton({
-            Name = "Launch Universal Recon Kit",
-            Callback = function()
-                task.spawn(modules.universal_recon)
-            end,
-        })
+    local function unload()
+        if unloaded then return end
+        unloaded = true
+        for _, fn in ipairs(cleanups) do pcall(fn) end
+        if getgenv and getgenv()._RemoteSpyUnload then pcall(getgenv()._RemoteSpyUnload) end
+        if getgenv and getgenv()._GameInspectorUnload then pcall(getgenv()._GameInspectorUnload) end
+        if getgenv and getgenv()._UniversalReconUnload then pcall(getgenv()._UniversalReconUnload) end
+        pcall(function() Rayfield:Destroy() end)
+        if getgenv then getgenv()._GameSuiteUnload = nil end
     end
+    if getgenv then getgenv()._GameSuiteUnload = unload end
 
     if detected and modules.games[detected.key] then
+        -- Supported Game: 3 clean tabs (Play | Player & Visuals | Tools & Recon)
+        local MainTab = Window:CreateTab("Play", 4483362458)
+        local PlayerTab = Window:CreateTab("Player & Visuals", 4483362458)
+
+        MainTab:CreateSection("Game Status")
+        MainTab:CreateParagraph({
+            Title = gameLabel,
+            Content = string.format("GameId: %d | PlaceId: %d | Status: Supported", game.GameId, game.PlaceId),
+        })
+
         modules.games[detected.key]({
             Window = Window,
+            MainTab = MainTab,
+            PlayerTab = PlayerTab,
             Rayfield = Rayfield,
             LocalPlayer = LocalPlayer,
             ReplicatedStorage = ReplicatedStorage,
@@ -2583,21 +2560,86 @@ do
             isUnloaded = function() return unloaded end,
             registerCleanup = function(fn) table.insert(cleanups, fn) end,
         })
+
+        -- Universal Player Movement (Speed, Free Fly, NoClip, InfJump)
+        local move = { SpeedBoost = false, WalkSpeed = 34, FreeFly = false, FlySpeed = 60, NoClip = false, InfJump = false }
+        PlayerTab:CreateSection("Movement")
+        PlayerTab:CreateToggle({
+            Name = "Speed Boost",
+            CurrentValue = false,
+            Callback = function(v)
+                move.SpeedBoost = v
+                local _, hum = modules.shared.getCharacterRoot(LocalPlayer)
+                if hum and not v then hum.WalkSpeed = 16 end
+            end,
+        })
+        PlayerTab:CreateSlider({ Name = "WalkSpeed", Range = { 16, 100 }, Increment = 2, CurrentValue = move.WalkSpeed, Callback = function(v) move.WalkSpeed = v end })
+        PlayerTab:CreateToggle({ Name = "Free Fly (WASD + Space/Ctrl)", CurrentValue = false, Callback = function(v) move.FreeFly = v end })
+        PlayerTab:CreateSlider({ Name = "Fly Speed", Range = { 20, 150 }, Increment = 5, CurrentValue = move.FlySpeed, Callback = function(v) move.FlySpeed = v end })
+        PlayerTab:CreateToggle({ Name = "NoClip", CurrentValue = false, Callback = function(v) move.NoClip = v end })
+        PlayerTab:CreateToggle({ Name = "Infinite Jump", CurrentValue = false, Callback = function(v) move.InfJump = v end })
+
+        local moveConn = RunService.Heartbeat:Connect(function(dt)
+            if unloaded then return end
+            local root, hum = modules.shared.getCharacterRoot(LocalPlayer)
+            if not root or not hum then return end
+            if move.SpeedBoost and hum.WalkSpeed ~= move.WalkSpeed then hum.WalkSpeed = move.WalkSpeed end
+            if move.FreeFly then
+                local cam = workspace.CurrentCamera
+                if cam then
+                    local vec = Vector3.zero
+                    if UserInputService:IsKeyDown(Enum.KeyCode.W) then vec += cam.CFrame.LookVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.S) then vec -= cam.CFrame.LookVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.D) then vec += cam.CFrame.RightVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.A) then vec -= cam.CFrame.RightVector end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then vec += Vector3.yAxis end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then vec -= Vector3.yAxis end
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    if vec.Magnitude > 0 then
+                        root.CFrame = root.CFrame + vec.Unit * (move.FlySpeed * dt)
+                    end
+                end
+            end
+        end)
+        local noclipConn = RunService.Stepped:Connect(function()
+            if not unloaded and move.NoClip and LocalPlayer.Character then
+                for _, p in ipairs(LocalPlayer.Character:GetDescendants()) do
+                    if p:IsA("BasePart") then p.CanCollide = false end
+                end
+            end
+        end)
+        local jumpConn = UserInputService.InputBegan:Connect(function(inp, gp)
+            if not unloaded and not gp and move.InfJump and inp.KeyCode == Enum.KeyCode.Space then
+                local _, hum = modules.shared.getCharacterRoot(LocalPlayer)
+                if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+            end
+        end)
+        table.insert(cleanups, function()
+            moveConn:Disconnect()
+            noclipConn:Disconnect()
+            jumpConn:Disconnect()
+            local _, hum = modules.shared.getCharacterRoot(LocalPlayer)
+            if hum then hum.WalkSpeed = 16 end
+        end)
+
+        PlayerTab:CreateSection("Hub")
+        PlayerTab:CreateButton({ Name = "Unload Hub", Callback = unload })
+    else
+        -- Unsupported Game: Home tab only (+ Tools & Recon)
+        local HomeTab = Window:CreateTab("Home", 4483362458)
+        HomeTab:CreateParagraph({
+            Title = "Unsupported Game",
+            Content = string.format("GameId: %d | PlaceId: %d\nUse Universal Recon Kit to map remotes, workspace folders, and modules.", game.GameId, game.PlaceId),
+        })
+        HomeTab:CreateButton({ Name = "Launch Universal Recon Kit", Callback = function() task.spawn(modules.universal_recon) end })
+        HomeTab:CreateButton({ Name = "Unload Hub", Callback = unload })
     end
 
     local ToolsTab = Window:CreateTab("Tools & Recon", 4483362458)
-    ToolsTab:CreateButton({
-        Name = "Launch Universal Recon Kit (Any Game)",
-        Callback = function() task.spawn(modules.universal_recon) end,
-    })
-    ToolsTab:CreateButton({
-        Name = "Launch RemoteSpy (RightShift)",
-        Callback = function() task.spawn(modules.remote_spy) end,
-    })
-    ToolsTab:CreateButton({
-        Name = "Launch Game Inspector (RightShift)",
-        Callback = function() task.spawn(modules.game_inspector) end,
-    })
+    ToolsTab:CreateSection("Recon & Debugging")
+    ToolsTab:CreateButton({ Name = "Launch Universal Recon Kit (Any Game)", Callback = function() task.spawn(modules.universal_recon) end })
+    ToolsTab:CreateButton({ Name = "Launch RemoteSpy (RightShift)", Callback = function() task.spawn(modules.remote_spy) end })
+    ToolsTab:CreateButton({ Name = "Launch Game Inspector (RightShift)", Callback = function() task.spawn(modules.game_inspector) end })
     ToolsTab:CreateButton({
         Name = "Run Vuln Auditor (Copy Report)",
         Callback = function()
@@ -2614,18 +2656,4 @@ do
             Rayfield:Notify({ Title = "ReconDB", Content = "getgenv().ReconDB initialized.", Duration = 3 })
         end,
     })
-
-    local function unload()
-        if unloaded then return end
-        unloaded = true
-        for _, fn in ipairs(cleanups) do pcall(fn) end
-        if getgenv and getgenv()._RemoteSpyUnload then pcall(getgenv()._RemoteSpyUnload) end
-        if getgenv and getgenv()._GameInspectorUnload then pcall(getgenv()._GameInspectorUnload) end
-        if getgenv and getgenv()._UniversalReconUnload then pcall(getgenv()._UniversalReconUnload) end
-        pcall(function() Rayfield:Destroy() end)
-        if getgenv then getgenv()._GameSuiteUnload = nil end
-    end
-
-    if getgenv then getgenv()._GameSuiteUnload = unload end
-    HomeTab:CreateButton({ Name = "Unload Hub", Callback = unload })
 end
