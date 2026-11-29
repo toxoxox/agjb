@@ -2273,7 +2273,8 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
     }
     local flags = {
         LowGfx = false, NoShadows = false, NoEffects = false, NoVfxDebris = false,
-        NoKillEffects = false, DeleteMap = false, FlatMaterials = false,
+        NoKillEffects = false, PurgeDestroy = false, StripEnemies = false,
+        DeleteMap = false, FlatMaterials = false,
         HideDecals = false, NoPost = false, Mute = false, AutoApply = true,
     }
     local renderOff = false
@@ -2475,23 +2476,95 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
         end
     end
 
-    -- Watch newly spawned objects + enemy deaths
+    -- Strip non-essential cosmetics from enemies/zombies (cuts per-enemy instance count dramatically)
+    local STRIP_CLASSES = {
+        Accessory = true, Hat = true, Shirt = true, Pants = true, ShirtGraphic = true,
+        CharacterMesh = true, Decal = true, Texture = true, ParticleEmitter = true,
+        Trail = true, Beam = true, Highlight = true, BillboardGui = true, SurfaceGui = true,
+        PointLight = true, SpotLight = true, SurfaceLight = true, Fire = true, Smoke = true, Sparkles = true,
+    }
+    local function stripEnemyModel(model)
+        if not model or isPlayerDescendant(model) then return end
+        for _, d in ipairs(model:GetDescendants()) do
+            if STRIP_CLASSES[d.ClassName] then
+                pcall(function() d:Destroy() end)
+            end
+        end
+    end
+
+    -- Destroy scattered death parts, dead enemy models, and VFX/debris instead of just hiding
+    local function purgeWorkspaceDebris()
+        -- 1. Destroy dead enemies & strip live ones if enabled
+        for _, folderName in ipairs({ "Enemies", "Zombies" }) do
+            local folder = workspace:FindFirstChild(folderName)
+            if folder then
+                for _, ent in ipairs(folder:GetChildren()) do
+                    if not modules.shared.isEntityAlive(ent) then
+                        pcall(function() ent:Destroy() end)
+                    elseif flags.StripEnemies then
+                        stripEnemyModel(ent)
+                    end
+                end
+            end
+        end
+        -- 2. Destroy loose scattered death parts / ragdolls / VFX folders directly in workspace
+        for _, child in ipairs(workspace:GetChildren()) do
+            local ln = child.Name:lower()
+            if not PROTECTED_ROOTS[ln] and not child:IsA("Camera") and not child:IsA("Terrain") and not isPlayerDescendant(child) then
+                if matchesVfxName(child.Name) then
+                    if child:IsA("Folder") then
+                        for _, sub in ipairs(child:GetChildren()) do pcall(function() sub:Destroy() end) end
+                    else
+                        pcall(function() child:Destroy() end)
+                    end
+                elseif child:IsA("BasePart") and not child.Anchored then
+                    -- Loose unanchored scattered death part / gib
+                    pcall(function() child:Destroy() end)
+                elseif child:IsA("Model") and not child:FindFirstChildOfClass("Humanoid") then
+                    -- Check if it's a ragdoll/gib/debris cluster (all unanchored parts or dead)
+                    local hasUnanchored = false
+                    for _, d in ipairs(child:GetDescendants()) do
+                        if d:IsA("BasePart") and not d.Anchored then hasUnanchored = true; break end
+                    end
+                    if hasUnanchored then
+                        pcall(function() child:Destroy() end)
+                    end
+                end
+            end
+        end
+        -- 3. Clear camera VFX
+        local cam = workspace.CurrentCamera
+        if cam then
+            for _, child in ipairs(cam:GetChildren()) do
+                pcall(function() child:Destroy() end)
+            end
+        end
+    end
+
+    -- Watch newly spawned objects + enemy deaths + auto-reapply DeleteMap
     local descConns = {}
     local function watchEnemyDeaths(folder)
         if not folder then return nil end
         return folder.DescendantAdded:Connect(function(d)
-            if not flags.NoKillEffects or isUnloaded() then return end
+            if isUnloaded() then return end
+            if flags.StripEnemies and STRIP_CLASSES[d.ClassName] then
+                pcall(function() d:Destroy() end)
+                return
+            end
             if d:IsA("Humanoid") then
                 d.Died:Connect(function()
-                    if not flags.NoKillEffects or isUnloaded() then return end
+                    if isUnloaded() then return end
                     local m = d.Parent
-                    if m then
+                    if not m then return end
+                    if flags.PurgeDestroy then
+                        task.defer(function() pcall(function() m:Destroy() end) end)
+                    elseif flags.NoKillEffects then
                         for _, part in ipairs(m:GetDescendants()) do
                             pcall(hideVfxObject, part)
                         end
                     end
                 end)
-            else
+            elseif flags.NoKillEffects then
                 pcall(applyTo, d)
             end
         end)
@@ -2502,10 +2575,33 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
         local function watch(root)
             if not root then return nil end
             return root.DescendantAdded:Connect(function(d)
-                if flags.AutoApply and not isUnloaded() then pcall(applyTo, d) end
+                if not flags.AutoApply or isUnloaded() then return end
+                if flags.PurgeDestroy and not isPlayerDescendant(d) and not isEnemyDescendant(d) then
+                    if d.Parent == workspace and d:IsA("BasePart") and not d.Anchored then
+                        pcall(function() d:Destroy() end)
+                        return
+                    elseif (d:IsA("ParticleEmitter") or d:IsA("Explosion") or d:IsA("Trail") or d:IsA("Beam")) then
+                        pcall(function() d:Destroy() end)
+                        return
+                    end
+                end
+                pcall(applyTo, d)
             end)
         end
         descConns.w = watch(workspace)
+        descConns.wc = workspace.ChildAdded:Connect(function(child)
+            if isUnloaded() then return end
+            local ln = child.Name:lower()
+            if PROTECTED_ROOTS[ln] or child:IsA("Camera") or child:IsA("Terrain") or isPlayerDescendant(child) then return end
+            if flags.PurgeDestroy and ((child:IsA("BasePart") and not child.Anchored) or matchesVfxName(child.Name)) then
+                task.defer(function() pcall(function() child:Destroy() end) end)
+            elseif flags.DeleteMap then
+                task.defer(function()
+                    orig.mapItems[child] = child.Parent
+                    pcall(function() child.Parent = nil end)
+                end)
+            end
+        end)
         descConns.c = watch(workspace.CurrentCamera)
         descConns.l = watch(Lighting)
         descConns.s = watch(SoundService)
@@ -2513,6 +2609,16 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
         descConns.z = watchEnemyDeaths(workspace:FindFirstChild("Zombies"))
     end
     ensureWatchers()
+
+    -- Periodic 2.5s debris/dead-part purge loop
+    task.spawn(function()
+        while not isUnloaded() do
+            task.wait(2.5)
+            if flags.PurgeDestroy or flags.StripEnemies then
+                pcall(purgeWorkspaceDebris)
+            end
+        end
+    end)
 
     -- Black Screen AFK Overlay with live useful info
     local blackGui, blackInfoLabel, blackSubLabel
@@ -2614,9 +2720,27 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
             local mem = "n/a"
             pcall(function() mem = string.format("%d MB", math.floor(Stats:GetTotalMemoryUsageMb())) end)
             local insts = 0
-            pcall(function() insts = #workspace:GetDescendants() end)
+            local topSummary = ""
             pcall(function()
-                statsPara:Set({ Title = "Performance", Content = string.format("FPS: %d | Ping: %s | Memory: %s | Workspace Instances: %d", fps, ping, mem, insts) })
+                insts = #workspace:GetDescendants()
+                local counts, loose = {}, 0
+                for _, c in ipairs(workspace:GetChildren()) do
+                    if c:IsA("BasePart") then
+                        loose += 1
+                    elseif not c:IsA("Camera") and not c:IsA("Terrain") then
+                        table.insert(counts, { name = c.Name, n = #c:GetDescendants() + 1 })
+                    end
+                end
+                if loose > 0 then table.insert(counts, { name = "LooseParts", n = loose }) end
+                table.sort(counts, function(a, b) return a.n > b.n end)
+                local top = {}
+                for i = 1, math.min(3, #counts) do
+                    table.insert(top, string.format("%s(%d)", counts[i].name, counts[i].n))
+                end
+                if #top > 0 then topSummary = " | Top: " .. table.concat(top, ", ") end
+            end)
+            pcall(function()
+                statsPara:Set({ Title = "Performance", Content = string.format("FPS: %d | Ping: %s | Memory: %s | Workspace: %d%s", fps, ping, mem, insts, topSummary) })
             end)
 
             if blackScreenEnabled and blackInfoLabel and blackInfoLabel.Parent then
@@ -2759,6 +2883,20 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
             else restore(orig.hiddenVfx, function(i, val) i.Transparency = val end) end
         end,
     })
+    toggles.PurgeDestroy = PerfTab:CreateToggle({
+        Name = "Purge Scattered Death Parts & Debris (Destroy)", CurrentValue = false, Flag = "PerfPurgeDestroy",
+        Callback = function(v)
+            flags.PurgeDestroy = v
+            if v then pcall(purgeWorkspaceDebris) end
+        end,
+    })
+    toggles.StripEnemies = PerfTab:CreateToggle({
+        Name = "Strip Enemy Cosmetics (Cut Instance Count)", CurrentValue = false, Flag = "PerfStripEnemies",
+        Callback = function(v)
+            flags.StripEnemies = v
+            if v then pcall(purgeWorkspaceDebris) end
+        end,
+    })
     toggles.DeleteMap = PerfTab:CreateToggle({
         Name = "Delete Map (Keep Walkable Floor)", CurrentValue = false, Flag = "PerfDeleteMap",
         Callback = function(v) setDeleteMap(v) end,
@@ -2817,7 +2955,7 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
     PerfTab:CreateButton({
         Name = "Preset: Max Performance (All Optimizations)",
         Callback = function()
-            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "NoVfxDebris", "NoKillEffects", "FlatMaterials", "HideDecals" }) do
+            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "NoVfxDebris", "NoKillEffects", "PurgeDestroy", "StripEnemies", "FlatMaterials", "HideDecals" }) do
                 pcall(function() toggles[key]:Set(true) end)
             end
             Rayfield:Notify({ Title = "Tox Hub Performance", Content = "Max Performance preset applied.", Duration = 3 })
@@ -2826,7 +2964,7 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
     PerfTab:CreateButton({
         Name = "Preset: Restore Everything",
         Callback = function()
-            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "NoVfxDebris", "NoKillEffects", "DeleteMap", "FlatMaterials", "HideDecals", "Mute", "BlackScreen" }) do
+            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "NoVfxDebris", "NoKillEffects", "PurgeDestroy", "StripEnemies", "DeleteMap", "FlatMaterials", "HideDecals", "Mute", "BlackScreen" }) do
                 pcall(function() toggles[key]:Set(false) end)
             end
             Rayfield:Notify({ Title = "Tox Hub Performance", Content = "All visual settings restored.", Duration = 3 })
