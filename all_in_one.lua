@@ -1,8 +1,8 @@
 -- c:\Users\Earl\OneDrive\Documents\agjb\all_in_one.lua
--- Modular Multi-Game Hub (Auto-Detect Game + 3-Tab UX + Unified Avoidance/Farm Modes + Auto-Execute)
+-- Modular Multi-Game Hub (Auto-Detect Game + Target Priorities + Low-HP Safe Mode + Auto-Save + Auto-Execute)
 -- Supported Games:
 --   [10761799890] [UPD] Anime Zombie Arena
---   [10774906753] Anime Zombie Survival
+--   [10774906753] Anime Zombie Survival (Lobby & Round)
 -- GitHub one-liner:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()
 
@@ -1812,70 +1812,70 @@ function modules.shared.isEntityAlive(entity)
     return true
 end
 
-function modules.shared.getNearestEntity(localPlayer, folder, maxRange)
+-- Unified Target Selector: Nearest | Lowest HP | Highest HP | Boss First | Cluster
+function modules.shared.getTarget(localPlayer, folder, maxRange, priority, nameFilter)
     local root = modules.shared.getCharacterRoot(localPlayer)
     if not root or not folder then return nil end
 
-    local bestDist = maxRange or math.huge
-    local bestEnt, bestPart = nil, nil
-
-    for _, ent in ipairs(folder:GetChildren()) do
-        if modules.shared.isEntityAlive(ent) then
-            local part = modules.shared.getEntityPart(ent)
-            if part then
-                local dist = (part.Position - root.Position).Magnitude
-                if dist < bestDist then
-                    bestDist = dist
-                    bestEnt = ent
-                    bestPart = part
-                end
-            end
-        end
-    end
-
-    if bestPart then
-        local delta = bestPart.Position - root.Position
-        local flat = Vector3.new(delta.X, 0, delta.Z)
-        local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
-        return bestEnt, bestPart, dir, bestPart.Position, bestDist
-    end
-    return nil
-end
-
-function modules.shared.getBestClusterTarget(localPlayer, folder, maxRange)
-    local root = modules.shared.getCharacterRoot(localPlayer)
-    if not root or not folder then return nil end
+    priority = priority or "Nearest"
+    local filterLower = (type(nameFilter) == "string" and nameFilter ~= "" and nameFilter:lower() ~= "all") and nameFilter:lower() or nil
 
     local candidates = {}
     for _, ent in ipairs(folder:GetChildren()) do
         if modules.shared.isEntityAlive(ent) then
-            local part = modules.shared.getEntityPart(ent)
-            if part then
-                local dist = (part.Position - root.Position).Magnitude
-                if dist <= (maxRange or math.huge) then
-                    table.insert(candidates, { entity = ent, part = part, pos = part.Position, dist = dist })
+            if not filterLower or ent.Name:lower():find(filterLower, 1, true) then
+                local part = modules.shared.getEntityPart(ent)
+                if part then
+                    local dist = (part.Position - root.Position).Magnitude
+                    if dist <= (maxRange or math.huge) then
+                        local hum = ent:FindFirstChildOfClass("Humanoid")
+                        local hp = (hum and hum.Health) or ent:GetAttribute("Health") or ent:GetAttribute("HP") or 100
+                        local maxHp = (hum and hum.MaxHealth) or hp
+                        local isBoss = ent:GetAttribute("Boss") == true or ent.Name:lower():find("boss", 1, true) ~= nil
+                        table.insert(candidates, {
+                            entity = ent, part = part, pos = part.Position,
+                            dist = dist, hp = hp, maxHp = maxHp, isBoss = isBoss,
+                        })
+                    end
                 end
             end
         end
     end
     if #candidates == 0 then return nil end
 
-    local best, bestScore = candidates[1], -math.huge
-    for _, c in ipairs(candidates) do
-        local neighbors = 0
-        for _, other in ipairs(candidates) do
-            if other ~= c and (other.pos - c.pos).Magnitude <= 16 then
-                neighbors += 1
+    local best = candidates[1]
+    if priority == "Nearest" then
+        for _, c in ipairs(candidates) do
+            if c.dist < best.dist then best = c end
+        end
+    elseif priority == "Lowest HP" then
+        for _, c in ipairs(candidates) do
+            if c.hp < best.hp or (c.hp == best.hp and c.dist < best.dist) then best = c end
+        end
+    elseif priority == "Highest HP" then
+        for _, c in ipairs(candidates) do
+            if c.hp > best.hp or (c.hp == best.hp and c.dist < best.dist) then best = c end
+        end
+    elseif priority == "Boss First" then
+        for _, c in ipairs(candidates) do
+            if (c.isBoss and not best.isBoss)
+                or (c.isBoss == best.isBoss and c.maxHp > best.maxHp)
+                or (c.isBoss == best.isBoss and c.maxHp == best.maxHp and c.dist < best.dist) then
+                best = c
             end
         end
-        local score = (neighbors * 25) - (c.dist * 0.4)
-        local hum = c.entity:FindFirstChildOfClass("Humanoid")
-        if hum and hum.MaxHealth > 0 and (hum.Health / hum.MaxHealth) < 0.25 then
-            score += 35
-        end
-        if score > bestScore then
-            bestScore = score
-            best = c
+    elseif priority == "Cluster" then
+        local bestScore = -math.huge
+        for _, c in ipairs(candidates) do
+            local neighbors = 0
+            for _, other in ipairs(candidates) do
+                if other ~= c and (other.pos - c.pos).Magnitude <= 16 then
+                    neighbors += 1
+                end
+            end
+            local score = (neighbors * 25) - (c.dist * 0.4)
+            if c.maxHp > 0 and (c.hp / c.maxHp) < 0.25 then score += 35 end
+            if score > bestScore then bestScore = score; best = c end
         end
     end
 
@@ -1883,6 +1883,14 @@ function modules.shared.getBestClusterTarget(localPlayer, folder, maxRange)
     local flat = Vector3.new(delta.X, 0, delta.Z)
     local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
     return best.entity, best.part, dir, best.pos, best.dist
+end
+
+function modules.shared.getNearestEntity(localPlayer, folder, maxRange)
+    return modules.shared.getTarget(localPlayer, folder, maxRange, "Nearest")
+end
+
+function modules.shared.getBestClusterTarget(localPlayer, folder, maxRange)
+    return modules.shared.getTarget(localPlayer, folder, maxRange, "Cluster")
 end
 
 function modules.shared.getSafestStandoffPos(localPlayer, folder, rootPos, enemyPos, standoff)
@@ -1950,8 +1958,33 @@ function modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, desire
     end
 end
 
--- Unified Avoidance & Farm controller (Off | Safe Kite | Safe Orbit | Hover Fly | Teleport Behind)
+-- Unified Avoidance & Farm + Low-HP Safe Mode (with hysteresis)
 function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, runtime)
+    local hpPct = (hum.MaxHealth > 0) and ((hum.Health / hum.MaxHealth) * 100) or 100
+    if opts.SafeMode then
+        if not runtime.inSafeMode and hpPct <= (opts.SafeHpThreshold or 35) then
+            runtime.inSafeMode = true
+        elseif runtime.inSafeMode and hpPct >= (opts.SafeRecoverHp or 75) then
+            runtime.inSafeMode = false
+        end
+    else
+        runtime.inSafeMode = false
+    end
+
+    if runtime.inSafeMode and folder then
+        -- Retreat high above nearest threat to safely regenerate HP
+        local _, part, _, pos = modules.shared.getNearestEntity(localPlayer, folder, 2000)
+        if part and pos then
+            hum.PlatformStand = true
+            hum.AutoRotate = false
+            local safeHover = pos + Vector3.new(0, 34, 0)
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            root.CFrame = CFrame.lookAt(safeHover, pos)
+            return
+        end
+    end
+
     local mode = opts.FarmMode or "Off"
     if mode == "Off" or not folder then
         hum.AutoRotate = true
@@ -1959,16 +1992,14 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         return
     end
 
-    local ent, part, dir, pos, dist = modules.shared.getNearestEntity(localPlayer, folder, opts.FarmRange or 2000)
+    local ent, part, dir, pos, dist = modules.shared.getTarget(localPlayer, folder, opts.FarmRange or 2000, opts.TargetPriority, opts.TargetFilter)
     if not part or not pos then
         hum.AutoRotate = true
         if hum.PlatformStand then hum.PlatformStand = false end
         return
     end
 
-    local hpRatio = (hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or 1
-    local standoff = (opts.Standoff or 20) + (hpRatio < 0.5 and 6 or 0)
-
+    local standoff = opts.Standoff or 20
     if mode == "Safe Kite" then
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
@@ -2002,7 +2033,6 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
     elseif mode == "Teleport Behind" then
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
-        -- Lock a stable offset direction per target so enemy turning to face us does NOT cause 180-deg flip-flop twitching
         if runtime.tpTarget ~= ent or not runtime.tpOffsetDir then
             runtime.tpTarget = ent
             local back = -part.CFrame.LookVector
@@ -2013,7 +2043,6 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         local tpPos = pos + runtime.tpOffsetDir * tpDist + Vector3.new(0, 0.5, 0)
         local err = (Vector3.new(tpPos.X, 0, tpPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
         local now = os.clock()
-        -- Rate-limit teleports and use a deadband so server physics never rubber-bands
         if err > 3.5 and (now - (runtime.lastTp or 0)) >= 0.22 then
             runtime.lastTp = now
             root.AssemblyLinearVelocity = Vector3.zero
@@ -2027,29 +2056,48 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
     end
 end
 
-function modules.shared.attachAvoidanceUI(Tab, opts, LocalPlayer)
-    Tab:CreateSection("Avoidance & Farm")
+function modules.shared.attachTargetingAndAvoidanceUI(Tab, opts, LocalPlayer)
+    Tab:CreateSection("Targeting & Priority")
+    Tab:CreateDropdown({
+        Name = "Target Priority",
+        Options = { "Nearest", "Lowest HP", "Highest HP", "Boss First", "Cluster" },
+        CurrentOption = { opts.TargetPriority or "Nearest" },
+        MultipleOptions = false,
+        Flag = "TargetPriority",
+        Callback = function(selected)
+            opts.TargetPriority = (type(selected) == "table" and selected[1] or selected) or "Nearest"
+        end,
+    })
+    Tab:CreateInput({
+        Name = "Target Name Filter (Optional)",
+        PlaceholderText = "All (or part of enemy name)",
+        RemoveTextAfterFocusLost = false,
+        Flag = "TargetFilter",
+        Callback = function(text) opts.TargetFilter = text end,
+    })
+
+    Tab:CreateSection("Avoidance & Safe Mode")
     Tab:CreateDropdown({
         Name = "Farm Mode",
         Options = { "Off", "Safe Kite", "Safe Orbit", "Hover Fly", "Teleport Behind" },
         CurrentOption = { opts.FarmMode or "Off" },
         MultipleOptions = false,
+        Flag = "FarmMode",
         Callback = function(selected)
-            local val = type(selected) == "table" and selected[1] or selected
-            opts.FarmMode = val or "Off"
+            opts.FarmMode = (type(selected) == "table" and selected[1] or selected) or "Off"
             if opts.FarmMode == "Off" then
                 local _, hum = modules.shared.getCharacterRoot(LocalPlayer)
-                if hum then
-                    hum.AutoRotate = true
-                    hum.PlatformStand = false
-                end
+                if hum then hum.AutoRotate = true; hum.PlatformStand = false end
             end
         end,
     })
-    Tab:CreateSlider({ Name = "Standoff / Orbit Distance", Range = { 6, 55 }, Increment = 1, CurrentValue = opts.Standoff, Callback = function(v) opts.Standoff = v end })
-    Tab:CreateSlider({ Name = "Hover Fly Height", Range = { 6, 40 }, Increment = 1, CurrentValue = opts.HoverHeight, Callback = function(v) opts.HoverHeight = v end })
-    Tab:CreateSlider({ Name = "Orbit Speed", Range = { 1, 8 }, Increment = 0.2, CurrentValue = opts.OrbitSpeed, Callback = function(v) opts.OrbitSpeed = v end })
-    Tab:CreateToggle({ Name = "Auto Dash / Dodge (< 12 Studs)", CurrentValue = false, Callback = function(v) opts.AutoDodge = v end })
+    Tab:CreateSlider({ Name = "Standoff / Orbit Distance", Range = { 6, 55 }, Increment = 1, CurrentValue = opts.Standoff, Flag = "StandoffDist", Callback = function(v) opts.Standoff = v end })
+    Tab:CreateSlider({ Name = "Hover Fly Height", Range = { 6, 40 }, Increment = 1, CurrentValue = opts.HoverHeight, Flag = "HoverHeight", Callback = function(v) opts.HoverHeight = v end })
+    Tab:CreateSlider({ Name = "Orbit Speed", Range = { 1, 8 }, Increment = 0.2, CurrentValue = opts.OrbitSpeed, Flag = "OrbitSpeed", Callback = function(v) opts.OrbitSpeed = v end })
+    Tab:CreateToggle({ Name = "Auto Dash / Dodge (< 12 Studs)", CurrentValue = false, Flag = "AutoDodge", Callback = function(v) opts.AutoDodge = v end })
+    Tab:CreateToggle({ Name = "Low-HP Safe Mode (Auto Retreat & Regen)", CurrentValue = false, Flag = "SafeMode", Callback = function(v) opts.SafeMode = v end })
+    Tab:CreateSlider({ Name = "Safe Mode Trigger HP (%)", Range = { 10, 75 }, Increment = 5, CurrentValue = opts.SafeHpThreshold, Flag = "SafeHpThreshold", Callback = function(v) opts.SafeHpThreshold = v end })
+    Tab:CreateSlider({ Name = "Safe Mode Recover HP (%)", Range = { 50, 95 }, Increment = 5, CurrentValue = opts.SafeRecoverHp, Flag = "SafeRecoverHp", Callback = function(v) opts.SafeRecoverHp = v end })
 end
 
 function modules.shared.dumpValue(val, depth, seen)
@@ -2168,19 +2216,24 @@ modules.games[10761799890] = function(ctx)
             "DashStrike", "Infliction", "Drifter", "UnitPower", "UnitToughness", "Healer",
         },
     }
-    local avoidOpts = { FarmMode = "Off", FarmRange = 2000, Standoff = 24, HoverHeight = 16, OrbitSpeed = 3.2, AutoDodge = false }
-    local runtime = { orbitAngle = 0, lastDodge = 0, lastTp = 0 }
+    local avoidOpts = {
+        TargetPriority = "Nearest", TargetFilter = "",
+        FarmMode = "Off", FarmRange = 2000, Standoff = 24, HoverHeight = 16, OrbitSpeed = 3.2,
+        AutoDodge = false, SafeMode = false, SafeHpThreshold = 35, SafeRecoverHp = 75,
+    }
+    local runtime = { orbitAngle = 0, lastDodge = 0, lastTp = 0, inSafeMode = false }
 
     MainTab:CreateSection("Combat")
-    MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Callback = function(v) state.KillAura = v end })
-    MainTab:CreateToggle({ Name = "Auto M1 (Single Nearest)", CurrentValue = false, Callback = function(v) state.AutoM1 = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability 1", CurrentValue = false, Callback = function(v) state.AutoAbility1 = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability 2 (+Release)", CurrentValue = false, Callback = function(v) state.AutoAbility2 = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability 3", CurrentValue = false, Callback = function(v) state.AutoAbility3 = v end })
-    MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Callback = function(v) state.RemoteSnipe = v end })
+    MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Flag = "ArenaKillAura", Callback = function(v) state.KillAura = v end })
+    MainTab:CreateToggle({ Name = "Auto M1 (Target Priority)", CurrentValue = false, Flag = "ArenaAutoM1", Callback = function(v) state.AutoM1 = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability 1", CurrentValue = false, Flag = "ArenaAb1", Callback = function(v) state.AutoAbility1 = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability 2 (+Release)", CurrentValue = false, Flag = "ArenaAb2", Callback = function(v) state.AutoAbility2 = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability 3", CurrentValue = false, Flag = "ArenaAb3", Callback = function(v) state.AutoAbility3 = v end })
+    MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Flag = "ArenaSnipe", Callback = function(v) state.RemoteSnipe = v end })
     MainTab:CreateToggle({
         Name = "No Busy / CastSlow Patch",
         CurrentValue = false,
+        Flag = "ArenaNoLock",
         Callback = function(v)
             state.NoClientLock = v
             if v then
@@ -2200,20 +2253,21 @@ modules.games[10761799890] = function(ctx)
             end
         end,
     })
-    MainTab:CreateSlider({ Name = "Attack Range", Range = { 20, 120 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
+    MainTab:CreateSlider({ Name = "Attack Range", Range = { 20, 120 }, Increment = 5, CurrentValue = config.AttackRange, Flag = "ArenaRange", Callback = function(v) config.AttackRange = v end })
 
-    S.attachAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
+    S.attachTargetingAndAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
 
     MainTab:CreateSection("Upgrades & Round")
     MainTab:CreateToggle({
         Name = "Auto Skip Rounds",
         CurrentValue = false,
+        Flag = "ArenaAutoSkip",
         Callback = function(v)
             state.AutoSkip = v
             if v and RoundRemote then RoundRemote:FireServer("AutoSkip", true) end
         end,
     })
-    MainTab:CreateToggle({ Name = "Auto Buy & Pick Upgrade", CurrentValue = false, Callback = function(v) state.AutoUpgrade = v end })
+    MainTab:CreateToggle({ Name = "Auto Buy & Pick Upgrade", CurrentValue = false, Flag = "ArenaAutoUpgrade", Callback = function(v) state.AutoUpgrade = v end })
     MainTab:CreateButton({
         Name = "Copy All Upgrades Info (Clipboard)",
         Callback = function()
@@ -2230,7 +2284,7 @@ modules.games[10761799890] = function(ctx)
 
     PlayerTab:CreateSection("Visuals")
     local overlayEnabled = false
-    PlayerTab:CreateToggle({ Name = "2D Enemy Overlay", CurrentValue = false, Callback = function(v) overlayEnabled = v end })
+    PlayerTab:CreateToggle({ Name = "2D Enemy Overlay", CurrentValue = false, Flag = "ArenaOverlay", Callback = function(v) overlayEnabled = v end })
 
     task.spawn(function()
         while not ctx.isUnloaded() do
@@ -2254,7 +2308,7 @@ modules.games[10761799890] = function(ctx)
                 task.wait(config.KillAuraDelay)
             elseif state.AutoM1 and CombatRemote and folder then
                 pcall(function()
-                    local _, _, dir = S.getNearestEntity(LocalPlayer, folder, config.AttackRange)
+                    local _, _, dir = S.getTarget(LocalPlayer, folder, config.AttackRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
                     if dir then CombatRemote:FireServer("M1", dir) end
                 end)
                 task.wait(config.M1Delay)
@@ -2391,49 +2445,96 @@ modules.games[10774906753] = function(ctx)
     local BarricadeRemote = Remotes and Remotes:FindFirstChild("Barricade")
     local GearRemote = Remotes and Remotes:FindFirstChild("Gear")
     local ResultChoiceRemote = Remotes and Remotes:FindFirstChild("ResultChoice")
+    -- Lobby remotes
+    local PlayRemote = Remotes and Remotes:FindFirstChild("Play")
+    local PartyStartRemote = Remotes and Remotes:FindFirstChild("PartyStart")
+    local ClaimDailyRemote = Remotes and Remotes:FindFirstChild("ClaimDaily")
+    local ClaimGiftRemote = Remotes and Remotes:FindFirstChild("ClaimGift")
+    local ClaimPassRemote = Remotes and Remotes:FindFirstChild("ClaimPass")
+    local GetBountiesRemote = Remotes and Remotes:FindFirstChild("GetBounties")
+
     local ZombiesFolder = workspace:FindFirstChild("Zombies")
+    local isLobby = workspace:FindFirstChild("Lobby") ~= nil and ZombiesFolder == nil
 
     local state = {
         KillAura = false, AutoPunch = false, AutoHit = false, AutoAbility = false,
         AutoGrenade = false, AutoAirstrike = false, AutoBarricade = false,
-        AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false,
-        AutoUpgrade = false, AutoRetry = false,
+        AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false, AutoUpgrade = false,
+        PostMatchAction = "None",
+        AutoPlayLobby = false, LobbyDifficulty = "Normal", AutoClaimLobby = false,
     }
-    local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.45, ShopDelay = 1.5 }
-    local avoidOpts = { FarmMode = "Off", FarmRange = 2000, Standoff = 16, HoverHeight = 14, OrbitSpeed = 3.2, AutoDodge = false }
-    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0 }
+    local config = { AttackRange = 40, AttackDelay = 0.1, AbilityDelay = 0.45, ShopDelay = 1.5, MinCluster = 1 }
+    local avoidOpts = {
+        TargetPriority = "Nearest", TargetFilter = "",
+        FarmMode = "Off", FarmRange = 2000, Standoff = 16, HoverHeight = 14, OrbitSpeed = 3.2,
+        AutoDodge = false, SafeMode = false, SafeHpThreshold = 35, SafeRecoverHp = 75,
+    }
+    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0, lastLobbyAct = 0, inSafeMode = false }
+
+    if isLobby then
+        MainTab:CreateSection("Lobby Auto-Play & Claim")
+        MainTab:CreateToggle({ Name = "Auto Play / Matchmake", CurrentValue = false, Flag = "SurvAutoPlayLobby", Callback = function(v) state.AutoPlayLobby = v end })
+        MainTab:CreateDropdown({
+            Name = "Match Difficulty",
+            Options = { "Easy", "Normal", "Hard", "Nightmare" },
+            CurrentOption = { "Normal" },
+            MultipleOptions = false,
+            Flag = "SurvLobbyDiff",
+            Callback = function(sel) state.LobbyDifficulty = (type(sel) == "table" and sel[1] or sel) or "Normal" end,
+        })
+        MainTab:CreateToggle({ Name = "Auto Claim Daily / Gifts / Pass / Bounties", CurrentValue = false, Flag = "SurvAutoClaim", Callback = function(v) state.AutoClaimLobby = v end })
+        MainTab:CreateButton({
+            Name = "Claim All Rewards Now",
+            Callback = function()
+                if ClaimDailyRemote then pcall(function() ClaimDailyRemote:FireServer() end) end
+                if ClaimGiftRemote then pcall(function() ClaimGiftRemote:FireServer() end) end
+                if ClaimPassRemote then pcall(function() ClaimPassRemote:FireServer() end) end
+                if GetBountiesRemote then pcall(function() GetBountiesRemote:FireServer() end) end
+            end,
+        })
+    end
 
     MainTab:CreateSection("Combat")
-    MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target Hit + Punch)", CurrentValue = false, Callback = function(v) state.KillAura = v end })
-    MainTab:CreateToggle({ Name = "Auto Punch (Nearest Zombie)", CurrentValue = false, Callback = function(v) state.AutoPunch = v end })
-    MainTab:CreateToggle({ Name = "Auto Hit (Target Zombie)", CurrentValue = false, Callback = function(v) state.AutoHit = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability (Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoAbility = v end })
-    MainTab:CreateSlider({ Name = "Attack Range", Range = { 10, 120 }, Increment = 5, CurrentValue = config.AttackRange, Callback = function(v) config.AttackRange = v end })
+    MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target Hit + Punch)", CurrentValue = false, Flag = "SurvKillAura", Callback = function(v) state.KillAura = v end })
+    MainTab:CreateToggle({ Name = "Auto Punch (Target Priority)", CurrentValue = false, Flag = "SurvAutoPunch", Callback = function(v) state.AutoPunch = v end })
+    MainTab:CreateToggle({ Name = "Auto Hit (Target Priority)", CurrentValue = false, Flag = "SurvAutoHit", Callback = function(v) state.AutoHit = v end })
+    MainTab:CreateToggle({ Name = "Auto Ability (Cluster Aim)", CurrentValue = false, Flag = "SurvAutoAbility", Callback = function(v) state.AutoAbility = v end })
+    MainTab:CreateSlider({ Name = "Attack Range", Range = { 10, 120 }, Increment = 5, CurrentValue = config.AttackRange, Flag = "SurvRange", Callback = function(v) config.AttackRange = v end })
 
-    S.attachAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
+    S.attachTargetingAndAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
 
     MainTab:CreateSection("Smart Auto Utilities")
-    MainTab:CreateToggle({ Name = "Auto Grenade (Smart Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoGrenade = v end })
-    MainTab:CreateToggle({ Name = "Auto Airstrike (Smart Cluster Aim)", CurrentValue = false, Callback = function(v) state.AutoAirstrike = v end })
-    MainTab:CreateToggle({ Name = "Smart Auto Barricade (Block Nearest)", CurrentValue = false, Callback = function(v) state.AutoBarricade = v end })
+    MainTab:CreateToggle({ Name = "Auto Grenade (Smart Cluster Aim)", CurrentValue = false, Flag = "SurvAutoGrenade", Callback = function(v) state.AutoGrenade = v end })
+    MainTab:CreateToggle({ Name = "Auto Airstrike (Smart Cluster Aim)", CurrentValue = false, Flag = "SurvAutoAirstrike", Callback = function(v) state.AutoAirstrike = v end })
+    MainTab:CreateToggle({ Name = "Smart Auto Barricade (Block Nearest)", CurrentValue = false, Flag = "SurvAutoBarricade", Callback = function(v) state.AutoBarricade = v end })
 
-    MainTab:CreateSection("Waves, Shop & Auto-Replay")
+    MainTab:CreateSection("Waves, Shop & Post-Match")
     MainTab:CreateToggle({
         Name = "Auto Skip / Skip Vote",
         CurrentValue = false,
+        Flag = "SurvAutoSkip",
         Callback = function(v)
             state.AutoSkip = v
             if v and AutoSkipRemote then pcall(function() AutoSkipRemote:FireServer(true) end) end
         end,
     })
-    MainTab:CreateToggle({ Name = "Auto Buy Health", CurrentValue = false, Callback = function(v) state.AutoBuyHealth = v end })
-    MainTab:CreateToggle({ Name = "Auto Buy Tier / TierUp", CurrentValue = false, Callback = function(v) state.AutoBuyTier = v end })
-    MainTab:CreateToggle({ Name = "Auto Upgrade", CurrentValue = false, Callback = function(v) state.AutoUpgrade = v end })
-    MainTab:CreateToggle({ Name = "Auto Retry on GameOver/Results", CurrentValue = false, Callback = function(v) state.AutoRetry = v end })
+    MainTab:CreateToggle({ Name = "Auto Buy Health", CurrentValue = false, Flag = "SurvAutoHealth", Callback = function(v) state.AutoBuyHealth = v end })
+    MainTab:CreateToggle({ Name = "Auto Buy Tier / TierUp", CurrentValue = false, Flag = "SurvAutoTier", Callback = function(v) state.AutoBuyTier = v end })
+    MainTab:CreateToggle({ Name = "Auto Upgrade", CurrentValue = false, Flag = "SurvAutoUpgrade", Callback = function(v) state.AutoUpgrade = v end })
+    MainTab:CreateDropdown({
+        Name = "Post-Match Action",
+        Options = { "None", "Auto Replay", "Auto Return to Lobby" },
+        CurrentOption = { "None" },
+        MultipleOptions = false,
+        Flag = "SurvPostMatch",
+        Callback = function(sel)
+            state.PostMatchAction = (type(sel) == "table" and sel[1] or sel) or "None"
+        end,
+    })
 
     PlayerTab:CreateSection("Visuals")
     local overlayEnabled = false
-    PlayerTab:CreateToggle({ Name = "2D Zombie Overlay (HP + Dist)", CurrentValue = false, Callback = function(v) overlayEnabled = v end })
+    PlayerTab:CreateToggle({ Name = "2D Zombie Overlay (HP + Dist)", CurrentValue = false, Flag = "SurvOverlay", Callback = function(v) overlayEnabled = v end })
 
     task.spawn(function()
         while not ctx.isUnloaded() do
@@ -2463,7 +2564,7 @@ modules.games[10774906753] = function(ctx)
                 task.wait(config.AttackDelay)
             elseif (state.AutoPunch or state.AutoHit) and folder then
                 pcall(function()
-                    local ent = S.getNearestEntity(LocalPlayer, folder, config.AttackRange)
+                    local ent = S.getTarget(LocalPlayer, folder, config.AttackRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
                     if ent then
                         if state.AutoPunch and PunchRemote then PunchRemote:FireServer() end
                         if state.AutoHit and HitRemote then HitRemote:FireServer(ent) end
@@ -2527,7 +2628,29 @@ modules.games[10774906753] = function(ctx)
                 if TierUpRemote then pcall(function() TierUpRemote:FireServer() end) end
             end
             if state.AutoUpgrade and UpgradeRemote then pcall(function() UpgradeRemote:FireServer() end) end
-            if state.AutoRetry and ResultChoiceRemote then pcall(function() ResultChoiceRemote:FireServer("Retry") end) end
+            if ResultChoiceRemote then
+                if state.PostMatchAction == "Auto Replay" then
+                    pcall(function() ResultChoiceRemote:FireServer("Retry") end)
+                elseif state.PostMatchAction == "Auto Return to Lobby" then
+                    pcall(function() ResultChoiceRemote:FireServer("Lobby") end)
+                end
+            end
+            if isLobby then
+                local now = os.clock()
+                if (now - runtime.lastLobbyAct) >= 5.0 then
+                    runtime.lastLobbyAct = now
+                    if state.AutoClaimLobby then
+                        if ClaimDailyRemote then pcall(function() ClaimDailyRemote:FireServer() end) end
+                        if ClaimGiftRemote then pcall(function() ClaimGiftRemote:FireServer() end) end
+                        if ClaimPassRemote then pcall(function() ClaimPassRemote:FireServer() end) end
+                        if GetBountiesRemote then pcall(function() GetBountiesRemote:FireServer() end) end
+                    end
+                    if state.AutoPlayLobby then
+                        if PlayRemote then pcall(function() PlayRemote:FireServer(state.LobbyDifficulty) end) end
+                        if PartyStartRemote then pcall(function() PartyStartRemote:FireServer(state.LobbyDifficulty) end) end
+                    end
+                end
+            end
             task.wait(config.ShopDelay)
         end
     end)
@@ -2568,6 +2691,15 @@ end
 pcall(modules.db_bridge)
 
 do
+    -- Singleton execution guard: prevents duplicate instances on autoexec / teleport
+    if getgenv and getgenv()._AGJB_Loading then
+        return
+    end
+    if getgenv then
+        getgenv()._AGJB_Loading = true
+        getgenv()._AGJB_TeleportQueued = false
+    end
+
     local cloneref = cloneref or function(inst) return inst end
     local setclipboard = setclipboard or toclipboard or function() end
     local Players = cloneref(game:GetService("Players"))
@@ -2598,7 +2730,7 @@ do
         local rem = ReplicatedStorage:FindFirstChild("Remotes")
         if rem and rem:FindFirstChild("Combat") and workspace:FindFirstChild("Enemies") then
             detected = GAME_REGISTRY[10761799890]
-        elseif rem and rem:FindFirstChild("Punch") and workspace:FindFirstChild("Zombies") then
+        elseif rem and rem:FindFirstChild("Punch") and (workspace:FindFirstChild("Zombies") or workspace:FindFirstChild("Lobby")) then
             detected = GAME_REGISTRY[10774906753]
         end
     end
@@ -2606,6 +2738,10 @@ do
     local okRay, Rayfield = pcall(function()
         return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
     end)
+
+    if getgenv then
+        getgenv()._AGJB_Loading = false
+    end
 
     if not okRay or not Rayfield then
         task.spawn(modules.universal_recon)
@@ -2620,7 +2756,11 @@ do
         Name = "AGJB Hub | " .. gameLabel,
         LoadingTitle = "AGJB Modular Hub",
         LoadingSubtitle = gameLabel,
-        ConfigurationSaving = { Enabled = false },
+        ConfigurationSaving = {
+            Enabled = true,
+            FolderName = "AGJB_Hub",
+            FileName = tostring(game.GameId),
+        },
         KeySystem = false,
     })
 
@@ -2643,7 +2783,7 @@ do
         MainTab:CreateSection("Game Status")
         MainTab:CreateParagraph({
             Title = gameLabel,
-            Content = string.format("GameId: %d | PlaceId: %d | Status: Supported", game.GameId, game.PlaceId),
+            Content = string.format("GameId: %d | PlaceId: %d | Auto-Save: ON", game.GameId, game.PlaceId),
         })
 
         modules.games[detected.key]({
@@ -2664,17 +2804,18 @@ do
         PlayerTab:CreateToggle({
             Name = "Speed Boost",
             CurrentValue = false,
+            Flag = "MoveSpeedBoost",
             Callback = function(v)
                 move.SpeedBoost = v
                 local _, hum = modules.shared.getCharacterRoot(LocalPlayer)
                 if hum and not v then hum.WalkSpeed = 16 end
             end,
         })
-        PlayerTab:CreateSlider({ Name = "WalkSpeed", Range = { 16, 100 }, Increment = 2, CurrentValue = move.WalkSpeed, Callback = function(v) move.WalkSpeed = v end })
-        PlayerTab:CreateToggle({ Name = "Free Fly (WASD + Space/Ctrl)", CurrentValue = false, Callback = function(v) move.FreeFly = v end })
-        PlayerTab:CreateSlider({ Name = "Fly Speed", Range = { 20, 150 }, Increment = 5, CurrentValue = move.FlySpeed, Callback = function(v) move.FlySpeed = v end })
-        PlayerTab:CreateToggle({ Name = "NoClip", CurrentValue = false, Callback = function(v) move.NoClip = v end })
-        PlayerTab:CreateToggle({ Name = "Infinite Jump", CurrentValue = false, Callback = function(v) move.InfJump = v end })
+        PlayerTab:CreateSlider({ Name = "WalkSpeed", Range = { 16, 100 }, Increment = 2, CurrentValue = move.WalkSpeed, Flag = "MoveWalkSpeed", Callback = function(v) move.WalkSpeed = v end })
+        PlayerTab:CreateToggle({ Name = "Free Fly (WASD + Space/Ctrl)", CurrentValue = false, Flag = "MoveFreeFly", Callback = function(v) move.FreeFly = v end })
+        PlayerTab:CreateSlider({ Name = "Fly Speed", Range = { 20, 150 }, Increment = 5, CurrentValue = move.FlySpeed, Flag = "MoveFlySpeed", Callback = function(v) move.FlySpeed = v end })
+        PlayerTab:CreateToggle({ Name = "NoClip", CurrentValue = false, Flag = "MoveNoClip", Callback = function(v) move.NoClip = v end })
+        PlayerTab:CreateToggle({ Name = "Infinite Jump", CurrentValue = false, Flag = "MoveInfJump", Callback = function(v) move.InfJump = v end })
 
         local moveConn = RunService.Heartbeat:Connect(function(dt)
             if unloaded then return end
@@ -2732,11 +2873,14 @@ do
     end
 
     local ToolsTab = Window:CreateTab("Tools & Recon", 4483362458)
-    ToolsTab:CreateSection("Auto-Execute")
+    ToolsTab:CreateSection("Auto-Execute (No Duplicate Guard)")
     local autoReinject = false
-    local tpConn = LocalPlayer.OnTeleport:Connect(function()
-        if autoReinject and type(queueTp) == "function" then
-            pcall(queueTp, HUB_LOADER)
+    local tpConn = LocalPlayer.OnTeleport:Connect(function(tpState)
+        if tpState == Enum.TeleportState.Started and autoReinject and type(queueTp) == "function" then
+            if not (getgenv and getgenv()._AGJB_TeleportQueued) then
+                if getgenv then getgenv()._AGJB_TeleportQueued = true end
+                pcall(queueTp, HUB_LOADER)
+            end
         end
     end)
     table.insert(cleanups, function() tpConn:Disconnect() end)
@@ -2744,14 +2888,9 @@ do
     ToolsTab:CreateToggle({
         Name = "Auto-Reinject on Teleport",
         CurrentValue = false,
+        Flag = "AutoReinjectTeleport",
         Callback = function(v)
             autoReinject = v
-            if v and type(queueTp) == "function" then
-                pcall(queueTp, HUB_LOADER)
-                Rayfield:Notify({ Title = "Auto-Execute", Content = "Queued hub for next server teleport.", Duration = 3 })
-            elseif v then
-                Rayfield:Notify({ Title = "Auto-Execute", Content = "queue_on_teleport unavailable; use Copy Loadstring below.", Duration = 3 })
-            end
         end,
     })
     ToolsTab:CreateButton({
@@ -2782,4 +2921,8 @@ do
             Rayfield:Notify({ Title = "ReconDB", Content = "getgenv().ReconDB initialized.", Duration = 3 })
         end,
     })
+
+    pcall(function()
+        Rayfield:LoadConfiguration()
+    end)
 end
