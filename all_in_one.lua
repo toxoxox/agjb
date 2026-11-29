@@ -1,5 +1,5 @@
 -- c:\Users\Earl\OneDrive\Documents\agjb\all_in_one.lua
--- Modular Multi-Game Hub (Auto-Detect Game + Target Priorities + Low-HP Safe Mode + Auto-Save + Auto-Execute)
+-- Tox Hub — Modular Multi-Game Hub (Auto-Detect Game + Smart Skills + Performance + Black Screen AFK)
 -- Supported Games:
 --   [10761799890] [UPD] Anime Zombie Arena
 --   [10774906753] Anime Zombie Survival (Lobby & Round)
@@ -2183,54 +2183,225 @@ function modules.shared.createOverlay(runService, localPlayer, getFolderFn, isUn
     return conn, clearDrawings
 end
 
-modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
+-- Smart Skill Auto-Detector: scans PlayerGui / attributes / config for available skill slots (1..4+)
+function modules.shared.detectAvailableSkills(localPlayer, maxSlots)
+    maxSlots = maxSlots or 4
+    local detected = {}
+    local foundAnyHud = false
+
+    local pgui = localPlayer and localPlayer:FindFirstChild("PlayerGui")
+    if pgui then
+        for _, inst in ipairs(pgui:GetDescendants()) do
+            if inst:IsA("GuiObject") and inst.Visible then
+                local n = inst.Name:lower()
+                local slotNum = tonumber(n:match("^skill[%s_%-]*(%d+)$"))
+                    or tonumber(n:match("^ability[%s_%-]*(%d+)$"))
+                    or tonumber(n:match("^move[%s_%-]*(%d+)$"))
+                    or tonumber(n:match("^slot[%s_%-]*(%d+)$"))
+                if slotNum and slotNum >= 1 and slotNum <= 8 then
+                    foundAnyHud = true
+                    local locked = inst:GetAttribute("Locked") == true or inst:GetAttribute("Unlocked") == false
+                    local onCd = false
+                    for _, child in ipairs(inst:GetDescendants()) do
+                        local cn = child.Name:lower()
+                        if (cn:find("lock") or cn:find("locked")) and child:IsA("GuiObject") and child.Visible then
+                            locked = true
+                        end
+                        if (cn:find("cooldown") or cn == "cd" or cn:find("timer")) and child:IsA("GuiObject") and child.Visible then
+                            if child:IsA("TextLabel") or child:IsA("TextButton") then
+                                local num = tonumber((child.Text or ""):match("[%d%.]+"))
+                                if num and num > 0.05 then onCd = true end
+                            elseif child.Size.Y.Scale > 0.03 or child.Size.Y.Offset > 2 then
+                                onCd = true
+                            end
+                        end
+                    end
+                    if not locked and not onCd then
+                        detected[slotNum] = true
+                    end
+                end
+            end
+        end
+    end
+
+    local list = {}
+    if foundAnyHud then
+        for i = 1, 8 do
+            if detected[i] then table.insert(list, i) end
+        end
+        return list
+    end
+
+    -- Fallback: auto-use all slots 1..maxSlots
+    for i = 1, maxSlots do
+        table.insert(list, i)
+    end
+    return list
+end
+
+modules.performance = function(Window, Rayfield, cleanups, isUnloaded, hubCtx)
     local Lighting = game:GetService("Lighting")
     local RunService = game:GetService("RunService")
     local Stats = game:GetService("Stats")
     local SoundService = game:GetService("SoundService")
     local Players = game:GetService("Players")
+    local CoreGui = game:GetService("CoreGui")
+    local LocalPlayer = Players.LocalPlayer
 
     local PerfTab = Window:CreateTab("Performance", 4483362458)
+
+    local function getUiParent()
+        if type(gethui) == "function" then
+            local ok, res = pcall(gethui)
+            if ok and res then return res end
+        end
+        local okCore = pcall(function() return CoreGui.Name end)
+        if okCore then return CoreGui end
+        return LocalPlayer:WaitForChild("PlayerGui")
+    end
 
     -- Original-value stores so every optimization is fully reversible
     local orig = {
         quality = nil, shadows = nil, fogEnd = nil,
-        effects = setmetatable({}, { __mode = "k" }),   -- particles/trails/beams/lights
+        effects = setmetatable({}, { __mode = "k" }),   -- particles/trails/beams/lights/highlights
         parts = setmetatable({}, { __mode = "k" }),     -- material/reflectance/castshadow
         decals = setmetatable({}, { __mode = "k" }),    -- decal/texture transparency
         sounds = setmetatable({}, { __mode = "k" }),    -- sound volume
         post = setmetatable({}, { __mode = "k" }),      -- post-processing effects
+        hiddenVfx = setmetatable({}, { __mode = "k" }), -- hidden vfx/debris parts
+        mapItems = {},                                  -- { inst = parent } for Delete Map
     }
-    local flags = { LowGfx = false, NoShadows = false, NoEffects = false, FlatMaterials = false, HideDecals = false, NoPost = false, Mute = false, AutoApply = true }
+    local flags = {
+        LowGfx = false, NoShadows = false, NoEffects = false, NoVfxDebris = false,
+        NoKillEffects = false, DeleteMap = false, FlatMaterials = false,
+        HideDecals = false, NoPost = false, Mute = false, AutoApply = true,
+    }
     local renderOff = false
+    local blackScreenEnabled = false
+    local safetyFloor = nil
+    local startTime = os.clock()
 
     local EFFECT_CLASSES = {
         ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true,
-        PointLight = true, SpotLight = true, SurfaceLight = true,
+        PointLight = true, SpotLight = true, SurfaceLight = true, Highlight = true,
     }
-    local POST_CLASSES = { BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true, DepthOfFieldEffect = true, SunRaysEffect = true }
+    local POST_CLASSES = { BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true, DepthOfFieldEffect = true, SunRaysEffect = true, Atmosphere = true }
+
+    local VFX_PATTERNS = {
+        "vfx", "fx", "effect", "debris", "particle", "slash", "impact", "blood", "gore",
+        "explosion", "hit", "kill", "death", "corpse", "ragdoll", "gib", "splatter",
+        "shockwave", "aura", "beam", "ring", "smoke", "spark", "trail", "flash", "burst", "projectile",
+    }
+    local PROTECTED_ROOTS = {
+        enemies = true, zombies = true, lobby = true, players = true, terrain = true, camera = true,
+        toxhub_safetyfloor = true,
+    }
+
+    local function isPlayerDescendant(inst)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p.Character and (inst == p.Character or inst:IsDescendantOf(p.Character)) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function isEnemyDescendant(inst)
+        local e = workspace:FindFirstChild("Enemies")
+        local z = workspace:FindFirstChild("Zombies")
+        if e and (inst == e or inst:IsDescendantOf(e)) then return true end
+        if z and (inst == z or inst:IsDescendantOf(z)) then return true end
+        return false
+    end
+
+    local function matchesVfxName(name)
+        local lower = name:lower()
+        for _, pat in ipairs(VFX_PATTERNS) do
+            if lower:find(pat, 1, true) then return true end
+        end
+        return false
+    end
+
+    local function hideVfxObject(inst)
+        if isPlayerDescendant(inst) then return end
+        if inst:IsA("BasePart") then
+            if orig.hiddenVfx[inst] == nil then orig.hiddenVfx[inst] = inst.Transparency end
+            inst.Transparency = 1
+            inst.CastShadow = false
+        elseif inst:IsA("ParticleEmitter") then
+            if orig.effects[inst] == nil then orig.effects[inst] = inst.Enabled end
+            inst.Enabled = false
+            pcall(function() inst:Clear() end)
+        elseif EFFECT_CLASSES[inst.ClassName] then
+            if orig.effects[inst] == nil then orig.effects[inst] = inst.Enabled end
+            inst.Enabled = false
+        elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+            inst.Enabled = false
+        elseif inst:IsA("Explosion") then
+            inst.Visible = false
+        end
+    end
 
     local function applyTo(inst)
         local cn = inst.ClassName
-        if flags.NoEffects and EFFECT_CLASSES[cn] then
-            if orig.effects[inst] == nil then orig.effects[inst] = inst.Enabled end
-            inst.Enabled = false
-        elseif flags.FlatMaterials and inst:IsA("BasePart") then
+        if flags.NoEffects or flags.NoVfxDebris then
+            if cn == "ParticleEmitter" then
+                if orig.effects[inst] == nil then orig.effects[inst] = inst.Enabled end
+                inst.Enabled = false
+                pcall(function() inst:Clear() end)
+            elseif EFFECT_CLASSES[cn] then
+                if orig.effects[inst] == nil then orig.effects[inst] = inst.Enabled end
+                inst.Enabled = false
+            elseif cn == "Explosion" then
+                inst.Visible = false
+            end
+        end
+        if flags.NoVfxDebris then
+            if not isPlayerDescendant(inst) and not isEnemyDescendant(inst) then
+                if (inst:IsA("Folder") or inst:IsA("Model") or inst:IsA("BasePart")) and matchesVfxName(inst.Name) then
+                    hideVfxObject(inst)
+                    for _, d in ipairs(inst:GetDescendants()) do
+                        pcall(hideVfxObject, d)
+                    end
+                elseif inst.Parent == workspace.CurrentCamera and not inst:IsA("Camera") then
+                    hideVfxObject(inst)
+                end
+            end
+        end
+        if flags.NoKillEffects then
+            if cn == "BillboardGui" and (isEnemyDescendant(inst) or matchesVfxName(inst.Name) or inst.Name:lower():find("dmg") or inst.Name:lower():find("damage")) then
+                inst.Enabled = false
+            elseif (inst:IsA("Model") or inst:IsA("BasePart")) and not isPlayerDescendant(inst) then
+                local ln = inst.Name:lower()
+                if ln:find("corpse") or ln:find("ragdoll") or ln:find("gib") or ln:find("blood") or ln:find("death") or ln:find("kill") then
+                    hideVfxObject(inst)
+                    for _, d in ipairs(inst:GetDescendants()) do pcall(hideVfxObject, d) end
+                end
+            end
+        end
+        if flags.FlatMaterials and inst:IsA("BasePart") then
             if not orig.parts[inst] then
                 orig.parts[inst] = { inst.Material, inst.Reflectance, inst.CastShadow }
             end
             inst.Material = Enum.Material.SmoothPlastic
             inst.Reflectance = 0
             inst.CastShadow = false
-        elseif flags.HideDecals and (cn == "Decal" or cn == "Texture") then
+        end
+        if flags.HideDecals and (cn == "Decal" or cn == "Texture") then
             if orig.decals[inst] == nil then orig.decals[inst] = inst.Transparency end
             inst.Transparency = 1
-        elseif flags.Mute and cn == "Sound" then
+        end
+        if flags.Mute and cn == "Sound" then
             if orig.sounds[inst] == nil then orig.sounds[inst] = inst.Volume end
             inst.Volume = 0
-        elseif flags.NoPost and POST_CLASSES[cn] then
-            if orig.post[inst] == nil then orig.post[inst] = inst.Enabled end
-            inst.Enabled = false
+        end
+        if flags.NoPost and POST_CLASSES[cn] then
+            if cn == "Atmosphere" then
+                inst.Density = 0
+            else
+                if orig.post[inst] == nil then orig.post[inst] = inst.Enabled end
+                inst.Enabled = false
+            end
         end
     end
 
@@ -2238,18 +2409,20 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
         task.spawn(function()
             local n = 0
             for _, root in ipairs(rootsList) do
-                for _, d in ipairs(root:GetDescendants()) do
-                    if isUnloaded() then return end
-                    pcall(applyTo, d)
-                    n += 1
-                    if n % 400 == 0 then task.wait() end
+                if root then
+                    for _, d in ipairs(root:GetDescendants()) do
+                        if isUnloaded() then return end
+                        pcall(applyTo, d)
+                        n += 1
+                        if n % 400 == 0 then task.wait() end
+                    end
                 end
             end
         end)
     end
 
     local function worldRoots()
-        return { workspace, Lighting, SoundService }
+        return { workspace, workspace.CurrentCamera, Lighting, SoundService }
     end
 
     local function restore(store, setter)
@@ -2259,21 +2432,173 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
         end
     end
 
+    -- Delete Map (reversible, spawns a clean safety floor under player)
+    local function setDeleteMap(enable)
+        flags.DeleteMap = enable
+        if enable then
+            if not safetyFloor or not safetyFloor.Parent then
+                local root = modules.shared.getCharacterRoot(LocalPlayer)
+                local y = root and (root.Position.Y - 3.5) or 0
+                local p = Instance.new("Part")
+                p.Name = "ToxHub_SafetyFloor"
+                p.Anchored = true
+                p.CanCollide = true
+                p.Size = Vector3.new(2048, 2, 2048)
+                p.Position = Vector3.new(root and root.Position.X or 0, y, root and root.Position.Z or 0)
+                p.Material = Enum.Material.SmoothPlastic
+                p.Color = Color3.fromRGB(24, 26, 32)
+                p.Transparency = 0.2
+                p.Parent = workspace
+                safetyFloor = p
+            end
+            for _, child in ipairs(workspace:GetChildren()) do
+                local ln = child.Name:lower()
+                if not PROTECTED_ROOTS[ln] and not child:IsA("Camera") and not child:IsA("Terrain") and not isPlayerDescendant(child) then
+                    orig.mapItems[child] = child.Parent
+                    pcall(function() child.Parent = nil end)
+                end
+            end
+            pcall(function()
+                if workspace.Terrain then workspace.Terrain.WaterTransparency = 1 end
+            end)
+        else
+            for inst, parent in pairs(orig.mapItems) do
+                pcall(function()
+                    if inst and parent then inst.Parent = parent end
+                end)
+                orig.mapItems[inst] = nil
+            end
+            if safetyFloor then
+                pcall(function() safetyFloor:Destroy() end)
+                safetyFloor = nil
+            end
+        end
+    end
+
+    -- Watch newly spawned objects + enemy deaths
     local descConns = {}
+    local function watchEnemyDeaths(folder)
+        if not folder then return nil end
+        return folder.DescendantAdded:Connect(function(d)
+            if not flags.NoKillEffects or isUnloaded() then return end
+            if d:IsA("Humanoid") then
+                d.Died:Connect(function()
+                    if not flags.NoKillEffects or isUnloaded() then return end
+                    local m = d.Parent
+                    if m then
+                        for _, part in ipairs(m:GetDescendants()) do
+                            pcall(hideVfxObject, part)
+                        end
+                    end
+                end)
+            else
+                pcall(applyTo, d)
+            end
+        end)
+    end
+
     local function ensureWatchers()
         if descConns.w then return end
         local function watch(root)
+            if not root then return nil end
             return root.DescendantAdded:Connect(function(d)
                 if flags.AutoApply and not isUnloaded() then pcall(applyTo, d) end
             end)
         end
         descConns.w = watch(workspace)
+        descConns.c = watch(workspace.CurrentCamera)
         descConns.l = watch(Lighting)
         descConns.s = watch(SoundService)
+        descConns.e = watchEnemyDeaths(workspace:FindFirstChild("Enemies"))
+        descConns.z = watchEnemyDeaths(workspace:FindFirstChild("Zombies"))
     end
     ensureWatchers()
 
-    -- Live stats
+    -- Black Screen AFK Overlay with live useful info
+    local blackGui, blackInfoLabel, blackSubLabel
+    local toggles = {}
+
+    local function destroyBlackScreen()
+        if blackGui then
+            pcall(function() blackGui:Destroy() end)
+            blackGui = nil
+            blackInfoLabel = nil
+            blackSubLabel = nil
+        end
+    end
+
+    local function createBlackScreen()
+        destroyBlackScreen()
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "ToxHub_BlackScreen"
+        gui.IgnoreGuiInset = true
+        gui.ResetOnSpawn = false
+        gui.DisplayOrder = 999999
+        gui.Parent = getUiParent()
+
+        local bg = Instance.new("Frame")
+        bg.Size = UDim2.fromScale(1, 1)
+        bg.BackgroundColor3 = Color3.fromRGB(6, 7, 10)
+        bg.BorderSizePixel = 0
+        bg.Parent = gui
+
+        local title = Instance.new("TextLabel")
+        title.Size = UDim2.new(1, -40, 0, 42)
+        title.Position = UDim2.new(0, 20, 0.24, 0)
+        title.BackgroundTransparency = 1
+        title.Font = Enum.Font.GothamBold
+        title.TextSize = 28
+        title.TextColor3 = Color3.fromRGB(110, 235, 165)
+        title.Text = "TOX HUB  —  AFK BLACK SCREEN"
+        title.Parent = bg
+
+        local sub = Instance.new("TextLabel")
+        sub.Size = UDim2.new(1, -40, 0, 26)
+        sub.Position = UDim2.new(0, 20, 0.24, 44)
+        sub.BackgroundTransparency = 1
+        sub.Font = Enum.Font.GothamSemibold
+        sub.TextSize = 15
+        sub.TextColor3 = Color3.fromRGB(165, 175, 195)
+        sub.Text = (hubCtx and hubCtx.gameLabel or "Roblox") .. "  |  PlaceId: " .. tostring(game.PlaceId)
+        sub.Parent = bg
+        blackSubLabel = sub
+
+        local info = Instance.new("TextLabel")
+        info.Size = UDim2.new(0, 620, 0, 240)
+        info.Position = UDim2.new(0.5, -310, 0.38, 0)
+        info.BackgroundColor3 = Color3.fromRGB(14, 16, 22)
+        info.BorderSizePixel = 0
+        info.Font = Enum.Font.Code
+        info.TextSize = 16
+        info.TextColor3 = Color3.fromRGB(225, 235, 245)
+        info.TextYAlignment = Enum.TextYAlignment.Center
+        info.Text = "Loading live status..."
+        info.Parent = bg
+        Instance.new("UICorner", info).CornerRadius = UDim.new(0, 10)
+        blackInfoLabel = info
+
+        local exitBtn = Instance.new("TextButton")
+        exitBtn.Size = UDim2.fromOffset(210, 38)
+        exitBtn.Position = UDim2.new(0.5, -105, 0.76, 0)
+        exitBtn.BackgroundColor3 = Color3.fromRGB(40, 130, 85)
+        exitBtn.Font = Enum.Font.GothamBold
+        exitBtn.TextSize = 14
+        exitBtn.TextColor3 = Color3.new(1, 1, 1)
+        exitBtn.Text = "Disable Black Screen"
+        exitBtn.Parent = bg
+        Instance.new("UICorner", exitBtn).CornerRadius = UDim.new(0, 8)
+        exitBtn.MouseButton1Click:Connect(function()
+            blackScreenEnabled = false
+            destroyBlackScreen()
+            if toggles.BlackScreen then
+                pcall(function() toggles.BlackScreen:Set(false) end)
+            end
+        end)
+
+        blackGui = gui
+    end
+
+    -- Live stats + Black Screen updater
     PerfTab:CreateSection("Live Stats")
     local statsPara = PerfTab:CreateParagraph({ Title = "Performance", Content = "Measuring..." })
     local frames, lastT = 0, os.clock()
@@ -2293,6 +2618,65 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
             pcall(function()
                 statsPara:Set({ Title = "Performance", Content = string.format("FPS: %d | Ping: %s | Memory: %s | Workspace Instances: %d", fps, ping, mem, insts) })
             end)
+
+            if blackScreenEnabled and blackInfoLabel and blackInfoLabel.Parent then
+                pcall(function()
+                    local elapsed = math.floor(now - startTime)
+                    local hrs = math.floor(elapsed / 3600)
+                    local mins = math.floor((elapsed % 3600) / 60)
+                    local secs = elapsed % 60
+                    local uptimeStr = string.format("%02d:%02d:%02d", hrs, mins, secs)
+
+                    local root, hum = modules.shared.getCharacterRoot(LocalPlayer)
+                    local hpStr = "Dead / Respawning"
+                    if hum then
+                        local pct = hum.MaxHealth > 0 and math.floor((hum.Health / hum.MaxHealth) * 100) or 0
+                        hpStr = string.format("%d / %d (%d%%)", math.floor(hum.Health), math.floor(hum.MaxHealth), pct)
+                    end
+
+                    local enemyFolder = workspace:FindFirstChild("Enemies") or workspace:FindFirstChild("Zombies")
+                    local aliveCount, nearestDist = 0, math.huge
+                    if enemyFolder then
+                        for _, e in ipairs(enemyFolder:GetChildren()) do
+                            if modules.shared.isEntityAlive(e) then
+                                aliveCount += 1
+                                if root then
+                                    local p = modules.shared.getEntityPart(e)
+                                    if p then
+                                        local d = (p.Position - root.Position).Magnitude
+                                        if d < nearestDist then nearestDist = d end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    local enemyStr = aliveCount > 0
+                        and string.format("%d alive (Nearest: %dm)", aliveCount, nearestDist < math.huge and math.floor(nearestDist) or 0)
+                        or "0 alive (Waiting / Lobby)"
+
+                    local lsParts = {}
+                    local ls = LocalPlayer:FindFirstChild("leaderstats")
+                    if ls then
+                        for _, v in ipairs(ls:GetChildren()) do
+                            if v:IsA("ValueBase") then
+                                table.insert(lsParts, string.format("%s: %s", v.Name, tostring(v.Value)))
+                            end
+                        end
+                    end
+                    local statsLine = #lsParts > 0 and table.concat(lsParts, "  |  ") or "No leaderstats"
+
+                    local renderStr = renderOff and "OFF (Low Power)" or "ON"
+                    blackInfoLabel.Text = table.concat({
+                        string.format("Uptime: %s   |   3D Render: %s", uptimeStr, renderStr),
+                        string.format("FPS: %d   |   Ping: %s   |   Mem: %s", fps, ping, mem),
+                        "------------------------------------------------",
+                        string.format("Player HP:   %s", hpStr),
+                        string.format("Enemies:     %s", enemyStr),
+                        string.format("Stats:       %s", statsLine),
+                        string.format("Workspace:   %d instances", insts),
+                    }, "\n")
+                end)
+            end
         end
     end)
 
@@ -2307,9 +2691,8 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
         Callback = function(v) if type(setfpscap) == "function" then pcall(setfpscap, v and 0 or 60) end end,
     })
 
-    -- Graphics
-    PerfTab:CreateSection("Graphics")
-    local toggles = {}
+    -- Graphics & VFX
+    PerfTab:CreateSection("Graphics, VFX & Map")
     toggles.LowGfx = PerfTab:CreateToggle({
         Name = "Lowest Graphics Quality", CurrentValue = false, Flag = "PerfLowGfx",
         Callback = function(v)
@@ -2357,6 +2740,29 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
             else restore(orig.effects, function(i, val) i.Enabled = val end) end
         end,
     })
+    toggles.NoVfxDebris = PerfTab:CreateToggle({
+        Name = "Disable All VFX & Debris FX (Aggressive)", CurrentValue = false, Flag = "PerfNoVfxDebris",
+        Callback = function(v)
+            flags.NoVfxDebris = v
+            if v then sweep(worldRoots())
+            else
+                restore(orig.hiddenVfx, function(i, val) i.Transparency = val end)
+                if not flags.NoEffects then restore(orig.effects, function(i, val) i.Enabled = val end) end
+            end
+        end,
+    })
+    toggles.NoKillEffects = PerfTab:CreateToggle({
+        Name = "Disable Enemy Kill Effects / Ragdolls / Popups", CurrentValue = false, Flag = "PerfNoKillFx",
+        Callback = function(v)
+            flags.NoKillEffects = v
+            if v then sweep({ workspace })
+            else restore(orig.hiddenVfx, function(i, val) i.Transparency = val end) end
+        end,
+    })
+    toggles.DeleteMap = PerfTab:CreateToggle({
+        Name = "Delete Map (Keep Walkable Floor)", CurrentValue = false, Flag = "PerfDeleteMap",
+        Callback = function(v) setDeleteMap(v) end,
+    })
     toggles.FlatMaterials = PerfTab:CreateToggle({
         Name = "Flat Materials (SmoothPlastic, No Reflections)", CurrentValue = false, Flag = "PerfFlat",
         Callback = function(v)
@@ -2391,7 +2797,13 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
 
     -- AFK / Low-power
     PerfTab:CreateSection("AFK / Low Power")
-    local blackout
+    toggles.BlackScreen = PerfTab:CreateToggle({
+        Name = "Black Screen Overlay (Live AFK Info)", CurrentValue = false, Flag = "PerfBlackScreen",
+        Callback = function(v)
+            blackScreenEnabled = v
+            if v then createBlackScreen() else destroyBlackScreen() end
+        end,
+    })
     PerfTab:CreateToggle({
         Name = "Disable 3D Rendering (AFK Farm Mode)", CurrentValue = false, Flag = "PerfNo3D",
         Callback = function(v)
@@ -2405,30 +2817,32 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
     PerfTab:CreateButton({
         Name = "Preset: Max Performance (All Optimizations)",
         Callback = function()
-            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "FlatMaterials", "HideDecals" }) do
+            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "NoVfxDebris", "NoKillEffects", "FlatMaterials", "HideDecals" }) do
                 pcall(function() toggles[key]:Set(true) end)
             end
-            Rayfield:Notify({ Title = "Performance", Content = "Max Performance preset applied.", Duration = 3 })
+            Rayfield:Notify({ Title = "Tox Hub Performance", Content = "Max Performance preset applied.", Duration = 3 })
         end,
     })
     PerfTab:CreateButton({
         Name = "Preset: Restore Everything",
         Callback = function()
-            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "FlatMaterials", "HideDecals", "Mute" }) do
+            for _, key in ipairs({ "LowGfx", "NoShadows", "NoPost", "NoEffects", "NoVfxDebris", "NoKillEffects", "DeleteMap", "FlatMaterials", "HideDecals", "Mute", "BlackScreen" }) do
                 pcall(function() toggles[key]:Set(false) end)
             end
-            Rayfield:Notify({ Title = "Performance", Content = "All visual settings restored.", Duration = 3 })
+            Rayfield:Notify({ Title = "Tox Hub Performance", Content = "All visual settings restored.", Duration = 3 })
         end,
     })
     PerfTab:CreateButton({
         Name = "Free Memory (Garbage Collect)",
         Callback = function()
             pcall(collectgarbage, "collect")
-            Rayfield:Notify({ Title = "Performance", Content = "Garbage collection complete.", Duration = 2 })
+            Rayfield:Notify({ Title = "Tox Hub Performance", Content = "Garbage collection complete.", Duration = 2 })
         end,
     })
 
     table.insert(cleanups, function()
+        destroyBlackScreen()
+        setDeleteMap(false)
         pcall(function() RunService:Set3dRenderingEnabled(true) end)
         for _, c in pairs(descConns) do pcall(function() c:Disconnect() end) end
         pcall(function() fpsConn:Disconnect() end)
@@ -2438,6 +2852,7 @@ modules.performance = function(Window, Rayfield, cleanups, isUnloaded)
         end)
         restore(orig.post, function(i, val) i.Enabled = val end)
         restore(orig.effects, function(i, val) i.Enabled = val end)
+        restore(orig.hiddenVfx, function(i, val) i.Transparency = val end)
         restore(orig.parts, function(i, val) i.Material, i.Reflectance, i.CastShadow = val[1], val[2], val[3] end)
         restore(orig.decals, function(i, val) i.Transparency = val end)
         restore(orig.sounds, function(i, val) i.Volume = val end)
@@ -2462,7 +2877,7 @@ modules.games[10761799890] = function(ctx)
 
     local state = {
         KillAura = false, AutoM1 = false,
-        AutoAbility1 = false, AutoAbility2 = false, AutoAbility3 = false,
+        AutoSkills = false,
         RemoteSnipe = false, NoClientLock = false,
         AutoSkip = false, AutoUpgrade = false,
     }
@@ -2487,9 +2902,7 @@ modules.games[10761799890] = function(ctx)
     MainTab:CreateSection("Combat")
     MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Flag = "ArenaKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto M1 (Target Priority)", CurrentValue = false, Flag = "ArenaAutoM1", Callback = function(v) state.AutoM1 = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability 1", CurrentValue = false, Flag = "ArenaAb1", Callback = function(v) state.AutoAbility1 = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability 2 (+Release)", CurrentValue = false, Flag = "ArenaAb2", Callback = function(v) state.AutoAbility2 = v end })
-    MainTab:CreateToggle({ Name = "Auto Ability 3", CurrentValue = false, Flag = "ArenaAb3", Callback = function(v) state.AutoAbility3 = v end })
+    MainTab:CreateToggle({ Name = "Smart Auto Skills (Auto-Detect All 4)", CurrentValue = false, Flag = "ArenaAutoSkills", Callback = function(v) state.AutoSkills = v end })
     MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Flag = "ArenaSnipe", Callback = function(v) state.RemoteSnipe = v end })
     MainTab:CreateToggle({
         Name = "No Busy / CastSlow Patch",
@@ -2582,19 +2995,20 @@ modules.games[10761799890] = function(ctx)
     task.spawn(function()
         while not ctx.isUnloaded() do
             local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
-            if (state.AutoAbility1 or state.AutoAbility2 or state.AutoAbility3) and CombatRemote and folder then
+            if state.AutoSkills and CombatRemote and folder then
                 pcall(function()
                     local range = state.RemoteSnipe and config.FarmRange or config.AttackRange
                     local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, folder, range)
                     if dir and pos then
-                        if state.AutoAbility1 then CombatRemote:FireServer("Ability", 1, dir, pos) end
-                        if state.AutoAbility2 then
-                            CombatRemote:FireServer("Ability", 2, dir, pos)
-                            task.delay(0.15, function()
-                                if not ctx.isUnloaded() then CombatRemote:FireServer("Release", 2) end
-                            end)
+                        local slots = S.detectAvailableSkills(LocalPlayer, 4)
+                        for _, slot in ipairs(slots) do
+                            CombatRemote:FireServer("Ability", slot, dir, pos)
+                            if slot == 2 then
+                                task.delay(0.15, function()
+                                    if not ctx.isUnloaded() then CombatRemote:FireServer("Release", 2) end
+                                end)
+                            end
                         end
-                        if state.AutoAbility3 then CombatRemote:FireServer("Ability", 3, dir, pos) end
                     end
                 end)
             end
@@ -2722,7 +3136,6 @@ modules.games[10774906753] = function(ctx)
     local state = {
         KillAura = false, AutoPunch = false, AutoHit = false, AutoAbility = false,
         SmartUtilities = false,
-        AbilitySlots = { true, true, true },
         AutoSkip = false, AutoBuyHealth = false, AutoBuyTier = false, AutoUpgrade = false,
         PostMatchAction = "None",
         AutoJoinLobby = false, JoinMethod = "Both", LobbyDifficulty = "Normal", AutoClaimLobby = false,
@@ -2733,7 +3146,7 @@ modules.games[10774906753] = function(ctx)
         FarmMode = "Off", FarmRange = 2000, Standoff = 16, HoverHeight = 14, OrbitSpeed = 3.2,
         AutoDodge = false, SafeMode = false, SafeHpThreshold = 35, SafeRecoverHp = 75,
     }
-    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0, lastLobbyAct = 0, inSafeMode = false, abilityLast = { 0, 0, 0 }, healthLevel = 0, tierLevel = 0 }
+    local runtime = { orbitAngle = 0, lastDash = 0, lastTp = 0, lastGrenade = 0, lastAirstrike = 0, lastBarricade = 0, lastLobbyAct = 0, inSafeMode = false, abilityLast = {}, healthLevel = 0, tierLevel = 0 }
 
     -- Resolve the player's current shop level from attributes (player, character, or HUD value), fall back to local counter
     local function readLevel(names, fallback)
@@ -2749,10 +3162,7 @@ modules.games[10774906753] = function(ctx)
     MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target Hit + Punch)", CurrentValue = false, Flag = "SurvKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto Punch (Target Priority)", CurrentValue = false, Flag = "SurvAutoPunch", Callback = function(v) state.AutoPunch = v end })
     MainTab:CreateToggle({ Name = "Auto Hit (Target Priority)", CurrentValue = false, Flag = "SurvAutoHit", Callback = function(v) state.AutoHit = v end })
-    MainTab:CreateToggle({ Name = "Auto Abilities (Aimed at Target)", CurrentValue = false, Flag = "SurvAutoAbility", Callback = function(v) state.AutoAbility = v end })
-    MainTab:CreateToggle({ Name = "  Use Ability 1", CurrentValue = true, Flag = "SurvAb1", Callback = function(v) state.AbilitySlots[1] = v end })
-    MainTab:CreateToggle({ Name = "  Use Ability 2", CurrentValue = true, Flag = "SurvAb2", Callback = function(v) state.AbilitySlots[2] = v end })
-    MainTab:CreateToggle({ Name = "  Use Ability 3", CurrentValue = true, Flag = "SurvAb3", Callback = function(v) state.AbilitySlots[3] = v end })
+    MainTab:CreateToggle({ Name = "Smart Auto Skills (Auto-Detect All 4)", CurrentValue = false, Flag = "SurvAutoAbility", Callback = function(v) state.AutoAbility = v end })
     MainTab:CreateSlider({ Name = "Ability Range", Range = { 20, 300 }, Increment = 10, CurrentValue = 120, Flag = "SurvAbRange", Callback = function(v) config.AbilityRange = v end })
     MainTab:CreateSlider({ Name = "Ability Retry Interval (s)", Range = { 0.2, 5 }, Increment = 0.1, CurrentValue = 0.6, Flag = "SurvAbCd", Callback = function(v) config.AbilityCooldown = v end })
     MainTab:CreateToggle({ Name = "Smart Auto Utilities (Adapts to Class/Gear)", CurrentValue = false, Flag = "SurvSmartUtils", Callback = function(v) state.SmartUtilities = v end })
@@ -2900,8 +3310,9 @@ modules.games[10774906753] = function(ctx)
                             local aim = (tpart.Position - root.Position)
                             if aim.Magnitude > 0.001 then
                                 aim = aim.Unit
-                                for slot = 1, 3 do
-                                    if state.AbilitySlots[slot] and (now - runtime.abilityLast[slot]) >= config.AbilityCooldown then
+                                local slots = S.detectAvailableSkills(LocalPlayer, 4)
+                                for _, slot in ipairs(slots) do
+                                    if (now - (runtime.abilityLast[slot] or 0)) >= config.AbilityCooldown then
                                         runtime.abilityLast[slot] = now
                                         AbilityRemote:FireServer(slot, aim)
                                     end
@@ -3093,12 +3504,12 @@ do
     local gameLabel = detected and detected.name or "Unsupported Game"
 
     local Window = Rayfield:CreateWindow({
-        Name = "AGJB Hub | " .. gameLabel,
-        LoadingTitle = "AGJB Modular Hub",
+        Name = "Tox Hub | " .. gameLabel,
+        LoadingTitle = "Tox Hub",
         LoadingSubtitle = gameLabel,
         ConfigurationSaving = {
             Enabled = true,
-            FolderName = "AGJB_Hub",
+            FolderName = "ToxHub",
             FileName = tostring(game.GameId),
         },
         KeySystem = false,
@@ -3212,7 +3623,7 @@ do
         HomeTab:CreateButton({ Name = "Unload Hub", Callback = unload })
     end
 
-    pcall(modules.performance, Window, Rayfield, cleanups, function() return unloaded end)
+    pcall(modules.performance, Window, Rayfield, cleanups, function() return unloaded end, { gameLabel = gameLabel })
 
     local ToolsTab = Window:CreateTab("Tools & Recon", 4483362458)
     ToolsTab:CreateSection("Auto-Execute (No Duplicate Guard)")
