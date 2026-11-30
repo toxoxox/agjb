@@ -154,10 +154,49 @@ function scanners.scanRemotes()
 end
 
 function scanners.scanWorkspace()
-    local lines = { "=== WORKSPACE ENTITIES & INTERACTABLES ===" }
+    local CollectionService = cloneref(game:GetService("CollectionService"))
+    local lines = { "=== WORKSPACE DEEP SCAN (ENTITIES, INTERACTABLES & AUTOMATION) ===" }
     local folderStats = {}
-    local prompts, clicks = {}, {}
+    local npcs, prompts, clicks, touches, seats, tools, values = {}, {}, {}, {}, {}, {}, {}
 
+    -- Build player character lookup so we separate NPCs/enemies from players
+    local playerChars = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character then playerChars[plr.Character] = true end
+    end
+
+    local function fmtPos(inst)
+        local p
+        if inst:IsA("BasePart") then
+            p = inst.Position
+        elseif inst:IsA("Model") then
+            local pp = inst.PrimaryPart or inst:FindFirstChild("HumanoidRootPart") or inst:FindFirstChildWhichIsA("BasePart")
+            if pp then p = pp.Position end
+        elseif inst.Parent and inst.Parent:IsA("BasePart") then
+            p = inst.Parent.Position
+        end
+        if p then
+            return string.format("(%.1f, %.1f, %.1f)", p.X, p.Y, p.Z)
+        end
+        return "(no-pos)"
+    end
+
+    local function fmtAttrs(inst)
+        local ok, attrs = pcall(function() return inst:GetAttributes() end)
+        if not ok or type(attrs) ~= "table" then return "" end
+        local parts = {}
+        local n = 0
+        for k, v in pairs(attrs) do
+            n += 1
+            if n <= 6 then
+                table.insert(parts, tostring(k) .. "=" .. serializeVal(v, 1))
+            end
+        end
+        if #parts == 0 then return "" end
+        return " | attrs={" .. table.concat(parts, ", ") .. "}"
+    end
+
+    -- 1. Top-level Folders/Models with sample children
     for _, child in ipairs(workspace:GetChildren()) do
         if child:IsA("Folder") or child:IsA("Model") then
             local humCount, partCount = 0, 0
@@ -165,27 +204,113 @@ function scanners.scanWorkspace()
                 if d:IsA("Humanoid") then humCount += 1
                 elseif d:IsA("BasePart") then partCount += 1 end
             end
-            if humCount > 0 or #child:GetChildren() > 0 then
-                table.insert(folderStats, string.format("- %s (%s): children=%d, humanoids=%d, parts=%d",
-                    child.Name, child.ClassName, #child:GetChildren(), humCount, partCount))
+            local subNames = {}
+            local kids = child:GetChildren()
+            for i = 1, math.min(#kids, 6) do
+                table.insert(subNames, kids[i].Name)
+            end
+            if humCount > 0 or #kids > 0 then
+                table.insert(folderStats, string.format("- %s (%s): children=%d, humanoids=%d, parts=%d | sample=[%s]%s",
+                    child.Name, child.ClassName, #kids, humCount, partCount, table.concat(subNames, ", "), fmtAttrs(child)))
             end
         end
     end
 
+    -- 2. Full descendant sweep for automation surfaces
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("ProximityPrompt") then
-            table.insert(prompts, string.format("- [Prompt] %s (Action=%q, Object=%q)", getInstancePath(d), d.ActionText, d.ObjectText))
+            table.insert(prompts, string.format("- [Prompt] %s (Action=%q, Object=%q, Hold=%.1fs, Dist=%d, Enabled=%s) @ %s",
+                getInstancePath(d), d.ActionText, d.ObjectText, d.HoldDuration, d.MaxActivationDistance, tostring(d.Enabled), fmtPos(d)))
         elseif d:IsA("ClickDetector") then
-            table.insert(clicks, string.format("- [Click] %s (MaxDist=%d)", getInstancePath(d), d.MaxActivationDistance))
+            table.insert(clicks, string.format("- [Click] %s (MaxDist=%d) @ %s",
+                getInstancePath(d), d.MaxActivationDistance, fmtPos(d)))
+        elseif d:IsA("TouchTransmitter") then
+            local parent = d.Parent
+            if parent and parent:IsA("BasePart") and not playerChars[parent.Parent] then
+                table.insert(touches, string.format("- [Touch] %s (Size=%.1fx%.1fx%.1f) @ %s%s",
+                    getInstancePath(parent), parent.Size.X, parent.Size.Y, parent.Size.Z, fmtPos(parent), fmtAttrs(parent)))
+            end
+        elseif d:IsA("Humanoid") then
+            local model = d.Parent
+            if model and model:IsA("Model") and not playerChars[model] then
+                table.insert(npcs, string.format("- [NPC] %s (HP=%.0f/%.0f, WS=%.1f) @ %s%s",
+                    getInstancePath(model), d.Health, d.MaxHealth, d.WalkSpeed, fmtPos(model), fmtAttrs(model)))
+            end
+        elseif d:IsA("VehicleSeat") or d:IsA("Seat") then
+            table.insert(seats, string.format("- [%s] %s @ %s", d.ClassName, getInstancePath(d), fmtPos(d)))
+        elseif d:IsA("Tool") then
+            table.insert(tools, string.format("- [Tool] %s%s", getInstancePath(d), fmtAttrs(d)))
+        elseif d:IsA("IntValue") or d:IsA("NumberValue") or d:IsA("StringValue") or d:IsA("BoolValue") then
+            if d.Parent == workspace or (d.Parent and d.Parent.Parent == workspace) then
+                table.insert(values, string.format("- [%s] %s = %s", d.ClassName, getInstancePath(d), serializeVal(d.Value, 1)))
+            end
         end
     end
 
-    table.insert(lines, "-- Top-Level Folders/Models --")
-    for _, s in ipairs(folderStats) do table.insert(lines, s) end
-    table.insert(lines, string.format("\n-- ProximityPrompts (%d) --", #prompts))
-    for i = 1, math.min(#prompts, 40) do table.insert(lines, prompts[i]) end
-    table.insert(lines, string.format("\n-- ClickDetectors (%d) --", #clicks))
-    for i = 1, math.min(#clicks, 40) do table.insert(lines, clicks[i]) end
+    -- 3. Player stats, Backpack tools & Attributes
+    local playerInfo = {}
+    table.insert(playerInfo, "- LocalPlayer" .. fmtAttrs(LocalPlayer))
+    if LocalPlayer.Character then
+        table.insert(playerInfo, "- Character" .. fmtAttrs(LocalPlayer.Character))
+    end
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if ls then
+        for _, v in ipairs(ls:GetChildren()) do
+            if v:IsA("ValueBase") then
+                table.insert(playerInfo, string.format("- leaderstats.%s = %s", v.Name, serializeVal(v.Value, 1)))
+            end
+        end
+    end
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") then
+                table.insert(tools, string.format("- [Backpack Tool] %s%s", getInstancePath(t), fmtAttrs(t)))
+            end
+        end
+    end
+
+    -- 4. CollectionService Tags present in Workspace
+    local tagLines = {}
+    local okTags, allTags = pcall(function() return CollectionService:GetAllTags() end)
+    if okTags and type(allTags) == "table" then
+        for _, tag in ipairs(allTags) do
+            local tagged = CollectionService:GetTagged(tag)
+            local wsCount = 0
+            local samplePath = nil
+            for _, inst in ipairs(tagged) do
+                if inst:IsDescendantOf(workspace) then
+                    wsCount += 1
+                    if not samplePath then samplePath = getInstancePath(inst) end
+                end
+            end
+            if wsCount > 0 then
+                table.insert(tagLines, string.format("- #%s (%d in Workspace) e.g. %s", tag, wsCount, samplePath))
+            end
+        end
+    end
+
+    local function appendSection(title, tbl, cap)
+        table.insert(lines, string.format("\n-- %s (%d) --", title, #tbl))
+        for i = 1, math.min(#tbl, cap) do
+            table.insert(lines, tbl[i])
+        end
+        if #tbl > cap then
+            table.insert(lines, string.format("... (+%d more)", #tbl - cap))
+        end
+    end
+
+    appendSection("Top-Level Folders/Models", folderStats, 60)
+    appendSection("NPCs / Enemies (Non-Player Humanoids)", npcs, 50)
+    appendSection("ProximityPrompts", prompts, 60)
+    appendSection("ClickDetectors", clicks, 50)
+    appendSection("TouchInterest Parts (Pickups/Portals/Zones)", touches, 60)
+    appendSection("Tools (Workspace & Backpack)", tools, 40)
+    appendSection("Seats & Vehicles", seats, 25)
+    appendSection("Workspace Values", values, 30)
+    appendSection("LocalPlayer Stats & Attributes", playerInfo, 30)
+    appendSection("CollectionService Tags in Workspace", tagLines, 40)
+
     return table.concat(lines, "\n")
 end
 
@@ -274,6 +399,59 @@ function scanners.scanGCVerbs(remoteNames)
     return table.concat(lines, "\n")
 end
 
+function scanners.scanScripts()
+    local lines = { "=== CLIENT SCRIPTS (LocalScripts & Client RunContext) ===" }
+    local roots = {
+        { "PlayerScripts", LocalPlayer:FindFirstChild("PlayerScripts") },
+        { "PlayerGui", LocalPlayer:FindFirstChild("PlayerGui") },
+        { "Character", LocalPlayer.Character },
+        { "Backpack", LocalPlayer:FindFirstChildOfClass("Backpack") },
+        { "ReplicatedFirst", ReplicatedFirst },
+        { "ReplicatedStorage", ReplicatedStorage },
+    }
+
+    local hasGetsenv = type(getsenv) == "function"
+    local total = 0
+    local seen = {}
+
+    for _, entry in ipairs(roots) do
+        local root = entry[2]
+        if root then
+            for _, inst in ipairs(root:GetDescendants()) do
+                local isClientScript = inst:IsA("LocalScript")
+                    or (inst:IsA("Script") and pcall(function() return inst.RunContext end) and inst.RunContext == Enum.RunContext.Client)
+                if isClientScript and not seen[inst] then
+                    seen[inst] = true
+                    total += 1
+                    local envSummary = ""
+                    if hasGetsenv and inst.Enabled then
+                        local ok, env = pcall(getsenv, inst)
+                        if ok and type(env) == "table" then
+                            local fns, keys = {}, 0
+                            for k, v in pairs(env) do
+                                keys += 1
+                                if type(v) == "function" and #fns < 6 then
+                                    table.insert(fns, tostring(k))
+                                end
+                            end
+                            if keys > 0 then
+                                envSummary = string.format(" | env(%d) fns=[%s]", keys, table.concat(fns, ", "))
+                            end
+                        end
+                    end
+                    table.insert(lines, string.format("- [%s] %s (Enabled=%s)%s",
+                        inst.ClassName, getInstancePath(inst), tostring(inst.Enabled), envSummary))
+                    if total >= 80 then break end
+                end
+            end
+        end
+        if total >= 80 then break end
+    end
+
+    table.insert(lines, 2, string.format("Total Client Scripts: %d (getsenv=%s)", total, tostring(hasGetsenv)))
+    return table.concat(lines, "\n")
+end
+
 function scanners.runFullRecon()
     local header = string.format(
         "=== UNIVERSAL GAME RECON ===\nPlaceId: %d | GameId: %d | PlaceVersion: %d | JobId: %s\nPlayers: %d/%d | LocalPlayer: %s",
@@ -282,9 +460,10 @@ function scanners.runFullRecon()
     )
     local remText, remNames = scanners.scanRemotes()
     local wsText = scanners.scanWorkspace()
+    local scriptText = scanners.scanScripts()
     local modText = scanners.scanModules()
     local gcText = scanners.scanGCVerbs(remNames)
-    local full = table.concat({ header, remText, wsText, modText, gcText }, "\n\n")
+    local full = table.concat({ header, remText, wsText, scriptText, modText, gcText }, "\n\n")
     setclipboard(full)
     local pushed = pushToReconDB("universal_recon", full)
     return full, pushed
