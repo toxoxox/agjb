@@ -453,9 +453,15 @@ function scanners.scanScripts()
 end
 
 function scanners.runFullRecon()
+    local MarketplaceService = cloneref(game:GetService("MarketplaceService"))
+    local gameName = "Unknown"
+    local okInfo, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+    if okInfo and type(info) == "table" and type(info.Name) == "string" and #info.Name > 0 then
+        gameName = info.Name
+    end
     local header = string.format(
-        "=== UNIVERSAL GAME RECON ===\nPlaceId: %d | GameId: %d | PlaceVersion: %d | JobId: %s\nPlayers: %d/%d | LocalPlayer: %s",
-        game.PlaceId, game.GameId, game.PlaceVersion, game.JobId,
+        "=== UNIVERSAL GAME RECON ===\nGameName: %s\nPlaceId: %d | GameId: %d | PlaceVersion: %d | JobId: %s\nPlayers: %d/%d | LocalPlayer: %s",
+        gameName, game.PlaceId, game.GameId, game.PlaceVersion, game.JobId,
         #Players:GetPlayers(), Players.MaxPlayers, LocalPlayer.Name
     )
     local remText, remNames = scanners.scanRemotes()

@@ -4,7 +4,7 @@
 --   [10761799890] [UPD] Anime Zombie Arena
 --   [10774906753] Anime Zombie Survival (Lobby & Round)
 --   [10774948213] Zombie Defense (Blaster)
---   [10775817418] Ability Arena
+--   [10775817418] Fight 999999 Noobs
 -- GitHub one-liner:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()
 
@@ -4292,7 +4292,7 @@ do
         [10761799890] = { name = "[UPD] Anime Zombie Arena", key = 10761799890 },
         [10774906753] = { name = "Anime Zombie Survival", key = 10774906753 },
         [10774948213] = { name = "Zombie Defense (Blaster)", key = 10774948213 },
-        [10775817418] = { name = "Ability Arena", key = 10775817418 },
+        [10775817418] = { name = "Fight 999999 Noobs", key = 10775817418 },
     }
 
     local detected = GAME_REGISTRY[game.GameId]
@@ -4322,9 +4322,16 @@ do
         return
     end
 
+    local MarketplaceService = cloneref(game:GetService("MarketplaceService"))
+    local liveGameName = nil
+    local okInfo, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+    if okInfo and type(info) == "table" and type(info.Name) == "string" and #info.Name > 0 then
+        liveGameName = info.Name
+    end
+
     local unloaded = false
     local cleanups = {}
-    local gameLabel = detected and detected.name or "Unsupported Game"
+    local gameLabel = liveGameName or (detected and detected.name) or "Unsupported Game"
 
     local Window = Rayfield:CreateWindow({
         Name = "Tox Hub | " .. gameLabel,
