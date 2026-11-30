@@ -76,10 +76,17 @@ local function getAliveZombies()
 	if not folder then return {} end
 	local list = {}
 	for _, model in ipairs(folder:GetChildren()) do
-		local hum = model:FindFirstChildOfClass("Humanoid")
-		local part = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-		if hum and hum.Health > 0 and part then
-			table.insert(list, { model = model, hum = hum, part = part })
+		if model:GetAttribute("TestDummy") ~= true then
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local part = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			if hum and hum.Health > 0 and part then
+				table.insert(list, {
+					model = model,
+					hum = hum,
+					part = part,
+					isBoss = model:GetAttribute("ZombieType") == "Boss",
+				})
+			end
 		end
 	end
 	return list

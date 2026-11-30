@@ -68,6 +68,16 @@ def init_db() -> sqlite3.Connection:
             last_seen TEXT,
             PRIMARY KEY (place_id, sig_hash)
         );
+
+        CREATE TABLE IF NOT EXISTS raw_dumps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            place_id INTEGER,
+            job_id TEXT,
+            source TEXT,
+            kind TEXT,
+            payload TEXT NOT NULL
+        );
         """
     )
     conn.commit()
@@ -90,12 +100,41 @@ def merge_list_unique(old_list, new_list):
 
 def ingest_payload(payload: dict) -> dict:
     now = utc_now()
-    place_id = int(payload.get("placeId") or 0)
-    game_id = int(payload.get("gameId") or 0)
-    game_name = str(payload.get("gameName") or f"Place_{place_id}")
-    executor = str(payload.get("executor") or "Unknown")
+    place_id = int(payload.get("placeId") or payload.get("place_id") or 0)
+    game_id = int(payload.get("gameId") or payload.get("game_id") or 0)
+    game_name = str(payload.get("gameName") or payload.get("name") or f"Place_{place_id}")
+    executor = str(payload.get("executor") or payload.get("source") or "Unknown")
 
     cur = DB.cursor()
+    raw_text = payload.get("payload")
+    if isinstance(raw_text, str) and raw_text.strip():
+        cur.execute(
+            """
+            INSERT INTO raw_dumps (ts, place_id, job_id, source, kind, payload)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now,
+                place_id,
+                str(payload.get("job_id") or payload.get("jobId") or ""),
+                str(payload.get("source") or "universal_recon"),
+                str(payload.get("kind") or "raw"),
+                raw_text,
+            ),
+        )
+        DB.commit()
+        out_file = GAMES_DIR / f"{place_id}_raw_recon.txt"
+        (BASE_DIR / "latest_dump.txt").write_text(raw_text, encoding="utf-8")
+        out_file.write_text(raw_text, encoding="utf-8")
+        return {
+            "ok": True,
+            "placeId": place_id,
+            "gameName": game_name,
+            "newUniqueCalls": 0,
+            "exported": str(out_file),
+            "saved_raw": True,
+            "chars": len(raw_text),
+        }
     cur.execute(
         """
         INSERT INTO games (place_id, game_id, name, first_seen, last_seen, executor)
