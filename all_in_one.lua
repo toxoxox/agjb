@@ -4828,6 +4828,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
+    local HUB_VERSION = "v2.1.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
@@ -4899,7 +4900,7 @@ do
             table.remove(runtimeLogs, 1)
         end
     end
-    addRuntimeLog("INIT", string.format("GameId=%d | PlaceId=%d | Label=%s | Player=%s", game.GameId, game.PlaceId, gameLabel, LocalPlayer.Name))
+    addRuntimeLog("INIT", string.format("Version=%s | GameId=%d | PlaceId=%d | Label=%s | Player=%s", HUB_VERSION, game.GameId, game.PlaceId, gameLabel, LocalPlayer.Name))
     local logConn = LogService.MessageOut:Connect(function(message, messageType)
         if unloaded then return end
         local tag = "OUT"
@@ -4915,8 +4916,8 @@ do
     table.insert(cleanups, function() logConn:Disconnect() end)
 
     local Window = Rayfield:CreateWindow({
-        Name = "Tox Hub | " .. gameLabel,
-        LoadingTitle = "Tox Hub",
+        Name = "Tox Hub " .. HUB_VERSION .. " | " .. gameLabel,
+        LoadingTitle = "Tox Hub " .. HUB_VERSION,
         LoadingSubtitle = gameLabel,
         ConfigurationSaving = {
             Enabled = true,
@@ -4945,7 +4946,7 @@ do
         MainTab:CreateSection("Game Status")
         MainTab:CreateParagraph({
             Title = gameLabel,
-            Content = string.format("GameId: %d | PlaceId: %d | Auto-Save: ON", game.GameId, game.PlaceId),
+            Content = string.format("Version: %s | GameId: %d | PlaceId: %d | Auto-Save: ON", HUB_VERSION, game.GameId, game.PlaceId),
         })
 
         modules.games[detected.key]({
