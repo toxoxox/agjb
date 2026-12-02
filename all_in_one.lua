@@ -4336,14 +4336,36 @@ modules.games[10774224502] = function(ctx)
         return nil
     end
 
+    local latestMeterStart = nil
+
+    local function extractEpochTimestamp(...)
+        for i = 1, select("#", ...) do
+            local v = select(i, ...)
+            if type(v) == "number" and v > 1e9 then
+                return v
+            elseif type(v) == "table" then
+                for _, tv in pairs(v) do
+                    if type(tv) == "number" and tv > 1e9 then
+                        return tv
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
     local throwConn, trainConn
     if ThrowEvent and ThrowEvent:IsA("RemoteEvent") then
         throwConn = ThrowEvent.OnClientEvent:Connect(function(...)
             local id = extractNumericId(...)
+            local mStart = extractEpochTimestamp(...)
+            if mStart then
+                latestMeterStart = mStart
+            end
             if id then
                 latestThrowId = id
                 throwIdUpdatedAt = os.clock()
-                log("THROW_EV", "sid=" .. tostring(id))
+                log("THROW_EV", "sid=" .. tostring(id) .. (mStart and (" meterStart=" .. tostring(mStart)) or ""))
             end
         end)
     end
@@ -4428,24 +4450,34 @@ modules.games[10774224502] = function(ctx)
 
     local function getPeakThrowTime()
         local now = Workspace:GetServerTimeNow()
-        if not ThrowMath or type(ThrowMath.meterPosition) ~= "function" or type(ThrowMath.boost) ~= "function" then
-            return now
+        if not ThrowMath or type(ThrowMath.meterPosition) ~= "function" then
+            return now, 0
         end
         local period = (Config and Config.Throw and Config.Throw.MeterPeriod) or 0.9615384615384615
         local bestT = now
-        local bestBoost = -math.huge
-        for i = 0, 23 do
-            local candidate = now + (i / 24) * period
-            local okPos, pos = pcall(ThrowMath.meterPosition, candidate)
-            if okPos and pos ~= nil then
-                local okBoost, b = pcall(ThrowMath.boost, pos)
-                if okBoost and type(b) == "number" and b > bestBoost then
-                    bestBoost = b
+        local bestScore = -math.huge
+        for i = 0, 47 do
+            local candidate = now + (i / 48) * period
+            local elapsed = latestMeterStart and (candidate - latestMeterStart) or candidate
+            local okPos, pos = pcall(ThrowMath.meterPosition, elapsed)
+            if not okPos or pos == nil then
+                okPos, pos = pcall(ThrowMath.meterPosition, candidate)
+            end
+            if okPos and type(pos) == "number" then
+                local score = pos
+                if type(ThrowMath.boost) == "function" then
+                    local okBoost, b = pcall(ThrowMath.boost, pos)
+                    if okBoost and type(b) == "number" then
+                        score = b
+                    end
+                end
+                if score > bestScore then
+                    bestScore = score
                     bestT = candidate
                 end
             end
         end
-        return bestT
+        return bestT, bestScore
     end
 
     local function getMyPlot()
@@ -4640,19 +4672,29 @@ modules.games[10774224502] = function(ctx)
                 task.wait(d)
                 if ctx.isUnloaded() or not state.AutoThrow then continue end
 
-                local peakT = getPeakThrowTime()
+                local peakT, peakScore = getPeakThrowTime()
+                local waitForPeak = peakT - Workspace:GetServerTimeNow()
+                if waitForPeak > 0.01 and waitForPeak < 1.1 then
+                    task.wait(waitForPeak)
+                end
+                if ctx.isUnloaded() or not state.AutoThrow then continue end
+
                 pcall(function() ThrowEvent:FireServer("Throw", sid, peakT) end)
                 task.wait(d)
                 if ctx.isUnloaded() or not state.AutoThrow then continue end
 
                 pcall(function() ThrowEvent:FireServer("Released", sid) end)
                 task.wait(d)
+                pcall(function() ThrowEvent:FireServer("SkipRoll", sid) end)
+                task.wait(d)
                 pcall(function() ThrowEvent:FireServer("Skip", sid) end)
+                task.wait(d)
+                pcall(function() ThrowEvent:FireServer("ResultShown", sid) end)
                 task.wait(d)
                 pcall(function() ThrowEvent:FireServer("ReturnCovered", sid) end)
                 task.wait(d)
                 pcall(function() ThrowEvent:FireServer("ReturnArrived", sid) end)
-                log("THROW", "Cycle complete sid=" .. tostring(sid))
+                log("THROW", string.format("Cycle complete sid=%s score=%.2f", tostring(sid), tonumber(peakScore) or 0))
                 task.wait(d)
             else
                 task.wait(0.2)
@@ -4828,7 +4870,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.1.0"
+    local HUB_VERSION = "v2.2.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
