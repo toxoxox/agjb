@@ -4734,6 +4734,25 @@ modules.games[10774224502] = function(ctx)
         Flag = "TAD_AutoTrain",
         Callback = function(v) state.AutoTrain = v end,
     })
+    MainTab:CreateButton({
+        Name = "Test Bonus Burst (1..10)",
+        Callback = function()
+            local sid = activeTrainSid or latestTrainId
+            if not sid or not TrainingEvent then
+                ctx.Rayfield:Notify({ Title = "Bonus Burst", Content = "Start training first so we have a session ID.", Duration = 3 })
+                return
+            end
+            task.spawn(function()
+                for i = 1, 10 do
+                    if ctx.isUnloaded() then break end
+                    pcall(function() TrainingEvent:FireServer("Bonus", sid, i) end)
+                    task.wait(0.03)
+                end
+                log("TRAIN", "Fired Bonus Burst 1..10 sid=" .. tostring(sid))
+                ctx.Rayfield:Notify({ Title = "Bonus Burst Sent", Content = "Fired Bonus 1..10 on sid=" .. tostring(sid) .. ". Watch Throw Power!", Duration = 3 })
+            end)
+        end,
+    })
     MainTab:CreateSlider({
         Name = "Train Step Delay (s)",
         Range = { 0.03, 1.0 },
@@ -5202,7 +5221,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.11.0"
+    local HUB_VERSION = "v2.11.1"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
