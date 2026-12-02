@@ -4263,6 +4263,7 @@ modules.games[10774224502] = function(ctx)
     local Window = ctx.Window
     local Workspace = game:GetService("Workspace")
     local HttpService = game:GetService("HttpService")
+    local log = ctx.log or function() end
 
     local function getRemote(name)
         return ReplicatedStorage:FindFirstChild(name)
@@ -4292,6 +4293,8 @@ modules.games[10774224502] = function(ctx)
 
     local DiceCatalog = safeRequire("DiceCatalog")
     local PlotBounds = safeRequire("PlotBounds")
+    local ThrowMath = safeRequire("ThrowMath")
+    local Config = safeRequire("Config")
 
     local state = {
         AutoThrow = false,
@@ -4340,6 +4343,7 @@ modules.games[10774224502] = function(ctx)
             if id then
                 latestThrowId = id
                 throwIdUpdatedAt = os.clock()
+                log("THROW_EV", "sid=" .. tostring(id))
             end
         end)
     end
@@ -4349,8 +4353,99 @@ modules.games[10774224502] = function(ctx)
             if id then
                 latestTrainId = id
                 trainIdUpdatedAt = os.clock()
+                log("TRAIN_EV", "sid=" .. tostring(id))
             end
         end)
+    end
+
+    local customThrowCFrame = nil
+    local tpBusy = false
+
+    local function getRoot()
+        local char = LocalPlayer.Character
+        return char and char:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function pivotTo(cf)
+        local char = LocalPlayer.Character
+        local root = getRoot()
+        if not char or not root or not cf then return false end
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            char:PivotTo(cf)
+        end)
+        return true
+    end
+
+    local function withTempTeleport(targetCf, waitSec, fn)
+        if not targetCf or tpBusy then return false end
+        local root = getRoot()
+        if not root then return false end
+        tpBusy = true
+        local savedCf = root.CFrame
+        pivotTo(targetCf)
+        task.wait(waitSec or 0.25)
+        local ok, err = pcall(fn)
+        if not ok then
+            log("ERR", "withTempTeleport fn failed: " .. tostring(err))
+        end
+        task.wait(0.1)
+        if not ctx.isUnloaded() then
+            pivotTo(savedCf)
+        end
+        tpBusy = false
+        return ok
+    end
+
+    local function getThrowZoneCFrame()
+        if customThrowCFrame then
+            return customThrowCFrame
+        end
+        local lobby = Workspace:FindFirstChild("Lobby")
+        if lobby then
+            for _, desc in ipairs(lobby:GetDescendants()) do
+                if desc:IsA("BasePart") or desc:IsA("Model") then
+                    local lower = string.lower(desc.Name)
+                    if string.find(lower, "throw") or string.find(lower, "entry") or string.find(lower, "pad") or string.find(lower, "zone") then
+                        local ok, p = pcall(function() return desc:GetPivot() end)
+                        if ok and p then
+                            return p * CFrame.new(0, 3, 0)
+                        end
+                    end
+                end
+            end
+        end
+        local barrier = Workspace:FindFirstChild("ThrowLaneBarrier")
+        if barrier then
+            local ok, p = pcall(function() return barrier:GetPivot() end)
+            if ok and p then
+                return p * CFrame.new(0, 3, -6)
+            end
+        end
+        return nil
+    end
+
+    local function getPeakThrowTime()
+        local now = Workspace:GetServerTimeNow()
+        if not ThrowMath or type(ThrowMath.meterPosition) ~= "function" or type(ThrowMath.boost) ~= "function" then
+            return now
+        end
+        local period = (Config and Config.Throw and Config.Throw.MeterPeriod) or 0.9615384615384615
+        local bestT = now
+        local bestBoost = -math.huge
+        for i = 0, 23 do
+            local candidate = now + (i / 24) * period
+            local okPos, pos = pcall(ThrowMath.meterPosition, candidate)
+            if okPos and pos ~= nil then
+                local okBoost, b = pcall(ThrowMath.boost, pos)
+                if okBoost and type(b) == "number" and b > bestBoost then
+                    bestBoost = b
+                    bestT = candidate
+                end
+            end
+        end
+        return bestT
     end
 
     local function getMyPlot()
@@ -4399,6 +4494,17 @@ modules.games[10774224502] = function(ctx)
         CurrentValue = false,
         Flag = "TAD_AutoThrow",
         Callback = function(v) state.AutoThrow = v end,
+    })
+    MainTab:CreateButton({
+        Name = "Set Throw Spot (Current Pos)",
+        Callback = function()
+            local root = getRoot()
+            if root then
+                customThrowCFrame = root.CFrame
+                log("THROW", string.format("Custom Throw Spot set: (%.1f, %.1f, %.1f)", root.Position.X, root.Position.Y, root.Position.Z))
+                ctx.Rayfield:Notify({ Title = "Throw Spot Saved", Content = "Auto Throw will stand here before throwing.", Duration = 3 })
+            end
+        end,
     })
     MainTab:CreateSlider({
         Name = "Throw Step Delay (s)",
@@ -4499,31 +4605,43 @@ modules.games[10774224502] = function(ctx)
 
     -- Worker Loops
     task.spawn(function()
-        local fallbackSeq = 1300
+        local lastWarnAt = 0
         while not ctx.isUnloaded() do
             if state.AutoThrow and ThrowEvent then
+                local zoneCf = getThrowZoneCFrame()
+                local root = getRoot()
+                if zoneCf and root and (root.Position - zoneCf.Position).Magnitude > 6 then
+                    pivotTo(zoneCf)
+                    task.wait(0.15)
+                end
+
                 local reqAt = os.clock()
                 pcall(function() ThrowEvent:FireServer("RequestEntry") end)
 
-                local waitEnd = os.clock() + 0.45
+                local waitEnd = os.clock() + 1.0
                 while not ctx.isUnloaded() and state.AutoThrow and throwIdUpdatedAt < reqAt and os.clock() < waitEnd do
                     task.wait(0.03)
                 end
 
                 if ctx.isUnloaded() or not state.AutoThrow then continue end
 
-                local sid = latestThrowId
-                if not sid then
-                    fallbackSeq += 1
-                    sid = fallbackSeq
+                if throwIdUpdatedAt < reqAt or not latestThrowId then
+                    if os.clock() - lastWarnAt > 5 then
+                        lastWarnAt = os.clock()
+                        log("THROW", "Waiting for server session ID (stand in Throw Zone or click Set Throw Spot)")
+                    end
+                    task.wait(0.5)
+                    continue
                 end
 
+                local sid = latestThrowId
                 local d = cfg.ThrowDelay
                 pcall(function() ThrowEvent:FireServer("EnterCovered", sid) end)
                 task.wait(d)
                 if ctx.isUnloaded() or not state.AutoThrow then continue end
 
-                pcall(function() ThrowEvent:FireServer("Throw", sid, Workspace:GetServerTimeNow()) end)
+                local peakT = getPeakThrowTime()
+                pcall(function() ThrowEvent:FireServer("Throw", sid, peakT) end)
                 task.wait(d)
                 if ctx.isUnloaded() or not state.AutoThrow then continue end
 
@@ -4534,6 +4652,7 @@ modules.games[10774224502] = function(ctx)
                 pcall(function() ThrowEvent:FireServer("ReturnCovered", sid) end)
                 task.wait(d)
                 pcall(function() ThrowEvent:FireServer("ReturnArrived", sid) end)
+                log("THROW", "Cycle complete sid=" .. tostring(sid))
                 task.wait(d)
             else
                 task.wait(0.2)
@@ -4545,6 +4664,16 @@ modules.games[10774224502] = function(ctx)
         local fallbackTrainId = 500
         while not ctx.isUnloaded() do
             if state.AutoTrain and TrainingEvent then
+                local plot = getMyPlot()
+                local bar = plot and plot:FindFirstChild("PowerUpgradeBar")
+                local root = getRoot()
+                if bar and root then
+                    local barCf = bar:GetPivot() * CFrame.new(0, 3, 4)
+                    if (root.Position - barCf.Position).Magnitude > 8 then
+                        pivotTo(barCf)
+                        task.wait(0.15)
+                    end
+                end
                 local sid = latestTrainId
                 if not sid then
                     fallbackTrainId += 1
@@ -4560,6 +4689,7 @@ modules.games[10774224502] = function(ctx)
                 pcall(function() TrainingEvent:FireServer("Stop", sid) end)
                 task.wait(d)
                 pcall(function() TrainingEvent:FireServer("StopCovered", sid) end)
+                log("TRAIN", "Cycle sid=" .. tostring(sid))
                 task.wait(d)
             else
                 task.wait(0.2)
@@ -4584,7 +4714,10 @@ modules.games[10774224502] = function(ctx)
                 local plot = getMyPlot()
                 local bar = plot and plot:FindFirstChild("PowerUpgradeBar")
                 if bar then
-                    pcall(function() TrainingUpgradeEvent:FireServer(bar, 1) end)
+                    withTempTeleport(bar:GetPivot() * CFrame.new(0, 3, 4), 0.2, function()
+                        TrainingUpgradeEvent:FireServer(bar, 1)
+                        log("UPGRADE", "Fired TrainingUpgradeEvent")
+                    end)
                 end
             end
 
@@ -4593,9 +4726,18 @@ modules.games[10774224502] = function(ctx)
             end
 
             if state.AutoBuyDice and DiceShopEvent and sortedDice then
+                local plot = getMyPlot()
+                local diceShop = plot and plot:FindFirstChild("DiceShop")
                 for _, entry in ipairs(sortedDice) do
                     if entry.id and not LocalPlayer:GetAttribute("OwnsDice_" .. tostring(entry.id)) then
-                        pcall(function() DiceShopEvent:FireServer(entry.id) end)
+                        if diceShop then
+                            withTempTeleport(diceShop:GetPivot() * CFrame.new(0, 3, 0), 0.35, function()
+                                DiceShopEvent:FireServer(entry.id)
+                                log("DICE", "Attempted buy " .. tostring(entry.id))
+                            end)
+                        else
+                            pcall(function() DiceShopEvent:FireServer(entry.id) end)
+                        end
                         break
                     end
                 end
@@ -4815,6 +4957,7 @@ do
             ReplicatedStorage = ReplicatedStorage,
             RunService = RunService,
             setclipboard = setclipboard,
+            log = addRuntimeLog,
             isUnloaded = function() return unloaded end,
             registerCleanup = function(fn) table.insert(cleanups, fn) end,
         })
