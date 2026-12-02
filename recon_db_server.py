@@ -114,6 +114,19 @@ class ReconHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            clean_path = self.path.split("?", 1)[0].lstrip("/")
+            if clean_path.endswith(".lua") and "/" not in clean_path and "\\" not in clean_path:
+                target = BASE_DIR / clean_path
+                if target.is_file():
+                    raw = target.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
             self._send_json(404, {"ok": False, "error": "not found"})
         finally:
             conn.close()
