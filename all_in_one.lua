@@ -4305,6 +4305,7 @@ modules.games[10774224502] = function(ctx)
         AutoUpgradePen = false,
         AutoPlaceBest = false,
         AutoSellWeak = false,
+        ShowDropModal = true,
     }
 
     local cfg = {
@@ -4679,6 +4680,12 @@ modules.games[10774224502] = function(ctx)
         Flag = "TAD_AutoThrow",
         Callback = function(v) state.AutoThrow = v end,
     })
+    MainTab:CreateToggle({
+        Name = "Show Drop Modal",
+        CurrentValue = true,
+        Flag = "TAD_ShowDropModal",
+        Callback = function(v) state.ShowDropModal = v end,
+    })
     MainTab:CreateButton({
         Name = "Set Throw Spot (Current Pos)",
         Callback = function()
@@ -4991,10 +4998,154 @@ modules.games[10774224502] = function(ctx)
         end
     end)
 
+    -- Drop Notification Modal (listens to LocalPlayer.Units.ChildAdded)
+    local RARITY_COLORS = {
+        Common = Color3.fromRGB(180, 185, 195),
+        Uncommon = Color3.fromRGB(80, 210, 115),
+        Rare = Color3.fromRGB(70, 155, 255),
+        Epic = Color3.fromRGB(175, 90, 255),
+        Legendary = Color3.fromRGB(255, 185, 50),
+        Mythic = Color3.fromRGB(255, 75, 110),
+        Divine = Color3.fromRGB(255, 235, 115),
+        Cosmic = Color3.fromRGB(85, 240, 255),
+        Spectral = Color3.fromRGB(165, 255, 225),
+        Primordial = Color3.fromRGB(255, 95, 215),
+        Exclusive = Color3.fromRGB(255, 130, 65),
+    }
+
+    local function getModalParent()
+        if type(gethui) == "function" then
+            local ok, res = pcall(gethui)
+            if ok and res then return res end
+        end
+        local core = game:GetService("CoreGui")
+        local okCore = pcall(function() return core.Name end)
+        if okCore then return core end
+        return LocalPlayer:FindFirstChild("PlayerGui")
+    end
+
+    local dropGui = Instance.new("ScreenGui")
+    dropGui.Name = "TAD_DropModal"
+    dropGui.ResetOnSpawn = false
+    dropGui.IgnoreGuiInset = true
+    dropGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    local dropCard = Instance.new("Frame")
+    dropCard.Size = UDim2.new(0, 340, 0, 74)
+    dropCard.Position = UDim2.new(0.5, -170, 0, 18)
+    dropCard.BackgroundColor3 = Color3.fromRGB(17, 20, 28)
+    dropCard.BackgroundTransparency = 0.06
+    dropCard.BorderSizePixel = 0
+    dropCard.Visible = false
+    dropCard.Parent = dropGui
+
+    local dropCorner = Instance.new("UICorner")
+    dropCorner.CornerRadius = UDim.new(0, 10)
+    dropCorner.Parent = dropCard
+
+    local dropStroke = Instance.new("UIStroke")
+    dropStroke.Thickness = 1.5
+    dropStroke.Color = Color3.fromRGB(70, 155, 255)
+    dropStroke.Parent = dropCard
+
+    local dropAccent = Instance.new("Frame")
+    dropAccent.Size = UDim2.new(0, 5, 1, -16)
+    dropAccent.Position = UDim2.new(0, 8, 0, 8)
+    dropAccent.BackgroundColor3 = Color3.fromRGB(70, 155, 255)
+    dropAccent.BorderSizePixel = 0
+    dropAccent.Parent = dropCard
+    local accentCorner = Instance.new("UICorner")
+    accentCorner.CornerRadius = UDim.new(0, 4)
+    accentCorner.Parent = dropAccent
+
+    local dropHeader = Instance.new("TextLabel")
+    dropHeader.Size = UDim2.new(1, -28, 0, 16)
+    dropHeader.Position = UDim2.new(0, 20, 0, 8)
+    dropHeader.BackgroundTransparency = 1
+    dropHeader.Font = Enum.Font.GothamBold
+    dropHeader.Text = "NEW UNIT OBTAINED"
+    dropHeader.TextColor3 = Color3.fromRGB(150, 160, 180)
+    dropHeader.TextSize = 11
+    dropHeader.TextXAlignment = Enum.TextXAlignment.Left
+    dropHeader.Parent = dropCard
+
+    local dropTitle = Instance.new("TextLabel")
+    dropTitle.Size = UDim2.new(1, -28, 0, 22)
+    dropTitle.Position = UDim2.new(0, 20, 0, 25)
+    dropTitle.BackgroundTransparency = 1
+    dropTitle.Font = Enum.Font.GothamBold
+    dropTitle.Text = ""
+    dropTitle.TextColor3 = Color3.fromRGB(240, 244, 255)
+    dropTitle.TextSize = 15
+    dropTitle.TextXAlignment = Enum.TextXAlignment.Left
+    dropTitle.TextTruncate = Enum.TextTruncate.AtEnd
+    dropTitle.Parent = dropCard
+
+    local dropSub = Instance.new("TextLabel")
+    dropSub.Size = UDim2.new(1, -28, 0, 18)
+    dropSub.Position = UDim2.new(0, 20, 0, 48)
+    dropSub.BackgroundTransparency = 1
+    dropSub.Font = Enum.Font.GothamMedium
+    dropSub.Text = ""
+    dropSub.TextColor3 = Color3.fromRGB(185, 200, 220)
+    dropSub.TextSize = 12
+    dropSub.TextXAlignment = Enum.TextXAlignment.Left
+    dropSub.TextTruncate = Enum.TextTruncate.AtEnd
+    dropSub.Parent = dropCard
+
+    dropGui.Parent = getModalParent()
+
+    local modalGen = 0
+    local function showDropModal(unitFolder)
+        if not unitFolder or ctx.isUnloaded() then return end
+        task.wait(0.08)
+        if not unitFolder.Parent or ctx.isUnloaded() then return end
+
+        local displayName = unitFolder:GetAttribute("DisplayName") or unitFolder:GetAttribute("ModelName") or unitFolder.Name
+        local rarity = unitFolder:GetAttribute("Rarity") or "Common"
+        local mutation = unitFolder:GetAttribute("Mutation") or ""
+        local income = unitFolder:GetAttribute("IncomePerSecond") or 0
+        local weight = unitFolder:GetAttribute("WeightKg") or 0
+        local sellPrice = unitFolder:GetAttribute("SellPrice") or 0
+
+        local mutPrefix = (#tostring(mutation) > 0 and mutation ~= "None") and ("[" .. tostring(mutation) .. "] ") or ""
+        local titleStr = string.format("[%s] %s%s", tostring(rarity), mutPrefix, tostring(displayName))
+        local subStr = string.format("+$%s/s  •  %.2f kg  •  Sell: $%s", tostring(income), tonumber(weight) or 0, tostring(sellPrice))
+
+        log("DROP", titleStr .. " | " .. subStr)
+        if not state.ShowDropModal then return end
+
+        local col = RARITY_COLORS[tostring(rarity)] or Color3.fromRGB(70, 155, 255)
+        dropStroke.Color = col
+        dropAccent.BackgroundColor3 = col
+        dropHeader.TextColor3 = col
+        dropTitle.Text = titleStr
+        dropSub.Text = subStr
+        dropCard.Visible = true
+
+        modalGen += 1
+        local myGen = modalGen
+        task.delay(3.5, function()
+            if modalGen == myGen and not ctx.isUnloaded() then
+                dropCard.Visible = false
+            end
+        end)
+    end
+
+    local unitAddedConn = nil
+    local unitsFolderRef = LocalPlayer:FindFirstChild("Units")
+    if unitsFolderRef then
+        unitAddedConn = unitsFolderRef.ChildAdded:Connect(function(child)
+            task.spawn(showDropModal, child)
+        end)
+    end
+
     ctx.registerCleanup(function()
         for k in pairs(state) do state[k] = false end
         if throwConn then throwConn:Disconnect() end
         if trainConn then trainConn:Disconnect() end
+        if unitAddedConn then unitAddedConn:Disconnect() end
+        pcall(function() dropGui:Destroy() end)
     end)
 end
 
@@ -5018,7 +5169,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.9.1"
+    local HUB_VERSION = "v2.10.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
