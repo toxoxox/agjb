@@ -4337,6 +4337,8 @@ modules.games[10774224502] = function(ctx)
     end
 
     local latestMeterStart = nil
+    local meterStartUpdatedAt = 0
+    local latestThrowEventName = nil
 
     local function extractEpochTimestamp(...)
         for i = 1, select("#", ...) do
@@ -4357,15 +4359,18 @@ modules.games[10774224502] = function(ctx)
     local throwConn, trainConn
     if ThrowEvent and ThrowEvent:IsA("RemoteEvent") then
         throwConn = ThrowEvent.OnClientEvent:Connect(function(...)
+            local evName = tostring(select(1, ...))
             local id = extractNumericId(...)
             local mStart = extractEpochTimestamp(...)
+            latestThrowEventName = evName
             if mStart then
                 latestMeterStart = mStart
+                meterStartUpdatedAt = os.clock()
             end
             if id then
                 latestThrowId = id
                 throwIdUpdatedAt = os.clock()
-                log("THROW_EV", "sid=" .. tostring(id) .. (mStart and (" meterStart=" .. tostring(mStart)) or ""))
+                log("THROW_EV", string.format("ev=%s sid=%s%s", evName, tostring(id), mStart and (" meterStart=" .. tostring(mStart)) or ""))
             end
         end)
     end
@@ -4752,8 +4757,13 @@ modules.games[10774224502] = function(ctx)
 
                 local sid = latestThrowId
                 local d = cfg.ThrowDelay
+                local enterAt = os.clock()
                 pcall(function() ThrowEvent:FireServer("EnterCovered", sid) end)
-                task.wait(math.max(0.25, d))
+
+                local meterWaitEnd = os.clock() + 1.5
+                while not ctx.isUnloaded() and state.AutoThrow and meterStartUpdatedAt < enterAt and os.clock() < meterWaitEnd do
+                    task.wait(0.03)
+                end
                 if ctx.isUnloaded() or not state.AutoThrow then
                     activeThrowCycle = false
                     continue
@@ -4770,22 +4780,20 @@ modules.games[10774224502] = function(ctx)
                 end
 
                 pcall(function() ThrowEvent:FireServer("Throw", sid, peakT) end)
-                task.wait(d)
+                task.wait(math.max(0.15, d))
                 if ctx.isUnloaded() or not state.AutoThrow then
                     activeThrowCycle = false
                     continue
                 end
 
                 pcall(function() ThrowEvent:FireServer("Released", sid) end)
-                task.wait(d)
+                task.wait(math.max(0.25, d))
                 pcall(function() ThrowEvent:FireServer("SkipRoll", sid) end)
-                task.wait(d)
+                task.wait(math.max(0.15, d))
                 pcall(function() ThrowEvent:FireServer("Skip", sid) end)
-                task.wait(d)
+                task.wait(math.max(0.15, d))
                 pcall(function() ThrowEvent:FireServer("ResultShown", sid) end)
-                task.wait(d)
-                pcall(function() ThrowEvent:FireServer("ReturnCovered", sid) end)
-                task.wait(d)
+                task.wait(math.max(0.15, d))
                 pcall(function() ThrowEvent:FireServer("ReturnArrived", sid) end)
                 log("THROW", string.format("Cycle complete sid=%s score=%.2f", tostring(sid), tonumber(peakScore) or 0))
                 activeThrowCycle = false
@@ -4987,8 +4995,8 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.5.1"
-    local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
+    local HUB_VERSION = "v2.6.0"
+    local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
     local LocalPlayer = Players.LocalPlayer
