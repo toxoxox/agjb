@@ -4716,6 +4716,7 @@ modules.games[10774224502] = function(ctx)
     -- Worker Loops
     task.spawn(function()
         local lastWarnAt = 0
+        local lastConsumedThrowId = nil
         while not ctx.isUnloaded() do
             if state.AutoThrow and ThrowEvent then
                 if priorityAction ~= nil or tpBusy then
@@ -4725,53 +4726,56 @@ modules.games[10774224502] = function(ctx)
                 activeThrowCycle = true
 
                 local zoneCf = customThrowCFrame or toGroundCFrame(getThrowZoneCFrame())
-                local root = getRoot()
-                if zoneCf and root and (root.Position - zoneCf.Position).Magnitude > 6 then
-                    pivotTo(zoneCf)
-                    task.wait(0.15)
-                end
-
-                local reqAt = os.clock()
-                pcall(function() ThrowEvent:FireServer("RequestEntry") end)
-
-                local waitEnd = os.clock() + 1.0
-                while not ctx.isUnloaded() and state.AutoThrow and throwIdUpdatedAt < reqAt and os.clock() < waitEnd do
-                    task.wait(0.03)
-                end
-
-                if ctx.isUnloaded() or not state.AutoThrow then
-                    activeThrowCycle = false
-                    continue
-                end
-
-                if throwIdUpdatedAt < reqAt or not latestThrowId then
-                    activeThrowCycle = false
-                    if os.clock() - lastWarnAt > 5 then
-                        lastWarnAt = os.clock()
-                        local zStr = zoneCf and string.format("(%.1f, %.1f, %.1f)", zoneCf.Position.X, zoneCf.Position.Y, zoneCf.Position.Z) or "nil"
-                        log("THROW", "Waiting for server session ID (zone=" .. zStr .. ")")
+                if latestThrowId == nil or latestThrowId == lastConsumedThrowId then
+                    local root = getRoot()
+                    if zoneCf and root and (root.Position - zoneCf.Position).Magnitude > 6 then
+                        pivotTo(zoneCf)
+                        task.wait(0.15)
                     end
-                    task.wait(0.5)
-                    continue
+
+                    pcall(function() ThrowEvent:FireServer("RequestEntry") end)
+
+                    local waitEnd = os.clock() + 1.5
+                    while not ctx.isUnloaded() and state.AutoThrow and (latestThrowId == nil or latestThrowId == lastConsumedThrowId) and os.clock() < waitEnd do
+                        task.wait(0.03)
+                    end
+
+                    if ctx.isUnloaded() or not state.AutoThrow then
+                        activeThrowCycle = false
+                        continue
+                    end
+
+                    if latestThrowId == nil or latestThrowId == lastConsumedThrowId then
+                        activeThrowCycle = false
+                        if os.clock() - lastWarnAt > 5 then
+                            lastWarnAt = os.clock()
+                            local zStr = zoneCf and string.format("(%.1f, %.1f, %.1f)", zoneCf.Position.X, zoneCf.Position.Y, zoneCf.Position.Z) or "nil"
+                            log("THROW", "Waiting for server session ID (zone=" .. zStr .. ")")
+                        end
+                        task.wait(0.5)
+                        continue
+                    end
                 end
 
                 local sid = latestThrowId
+                lastConsumedThrowId = sid
                 local d = cfg.ThrowDelay
-                local enterAt = os.clock()
                 pcall(function() ThrowEvent:FireServer("EnterCovered", sid) end)
-
-                local meterWaitEnd = os.clock() + 1.5
-                while not ctx.isUnloaded() and state.AutoThrow and meterStartUpdatedAt < enterAt and os.clock() < meterWaitEnd do
-                    task.wait(0.03)
-                end
+                task.wait(math.max(0.55, d))
                 if ctx.isUnloaded() or not state.AutoThrow then
                     activeThrowCycle = false
                     continue
                 end
 
+                local period = (Config and Config.Throw and Config.Throw.MeterPeriod) or 0.9615384615384615
                 local peakT, peakScore = getPeakThrowTime()
+                if latestMeterStart then
+                    while peakT < latestMeterStart + 0.5 do
+                        peakT = peakT + period
+                    end
+                end
                 local waitForPeak = peakT - Workspace:GetServerTimeNow()
-                if waitForPeak > 0.01 and waitForPeak < 1.1 then
+                if waitForPeak > 0.01 and waitForPeak < 1.2 then
                     task.wait(waitForPeak)
                 end
                 if ctx.isUnloaded() or not state.AutoThrow then
@@ -4780,24 +4784,26 @@ modules.games[10774224502] = function(ctx)
                 end
 
                 pcall(function() ThrowEvent:FireServer("Throw", sid, peakT) end)
-                task.wait(math.max(0.15, d))
+                task.wait(math.max(0.2, d))
                 if ctx.isUnloaded() or not state.AutoThrow then
                     activeThrowCycle = false
                     continue
                 end
 
                 pcall(function() ThrowEvent:FireServer("Released", sid) end)
-                task.wait(math.max(0.25, d))
+                task.wait(math.max(0.3, d))
                 pcall(function() ThrowEvent:FireServer("SkipRoll", sid) end)
-                task.wait(math.max(0.15, d))
-                pcall(function() ThrowEvent:FireServer("Skip", sid) end)
-                task.wait(math.max(0.15, d))
+                task.wait(math.max(0.2, d))
                 pcall(function() ThrowEvent:FireServer("ResultShown", sid) end)
-                task.wait(math.max(0.15, d))
+                task.wait(math.max(0.2, d))
+                pcall(function() ThrowEvent:FireServer("ThrowAgain", sid) end)
+                task.wait(math.max(0.2, d))
+                pcall(function() ThrowEvent:FireServer("ReturnCovered", sid) end)
+                task.wait(math.max(0.2, d))
                 pcall(function() ThrowEvent:FireServer("ReturnArrived", sid) end)
                 log("THROW", string.format("Cycle complete sid=%s score=%.2f", tostring(sid), tonumber(peakScore) or 0))
                 activeThrowCycle = false
-                task.wait(d)
+                task.wait(math.max(0.25, d))
             else
                 activeThrowCycle = false
                 task.wait(0.2)
@@ -4995,7 +5001,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.6.0"
+    local HUB_VERSION = "v2.7.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
