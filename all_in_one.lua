@@ -4358,6 +4358,7 @@ modules.games[10774224502] = function(ctx)
     end
 
     local activeThrowSid = nil
+    local returningSid = nil
     local throwStartedAt = 0
     local activeThrowCycle = false
     local getPeakThrowTime
@@ -4420,19 +4421,24 @@ modules.games[10774224502] = function(ctx)
                     end
                 end)
             elseif evName == "Launch" then
-                task.delay(0.85, function()
-                    if not state.AutoThrow or ctx.isUnloaded() or activeThrowSid ~= id then return end
-                    pcall(function() ThrowEvent:FireServer("SkipRoll", id) end)
-                    task.wait(0.15)
-                    if not state.AutoThrow or ctx.isUnloaded() or activeThrowSid ~= id then return end
-                    pcall(function() ThrowEvent:FireServer("ResultShown", id) end)
-                    task.wait(0.15)
-                    if not state.AutoThrow or ctx.isUnloaded() or activeThrowSid ~= id then return end
-                    pcall(function() ThrowEvent:FireServer("ThrowAgain", id) end)
+                task.spawn(function()
+                    task.wait(0.8)
+                    while state.AutoThrow and not ctx.isUnloaded() and activeThrowSid == id and returningSid ~= id do
+                        pcall(function() ThrowEvent:FireServer("SkipRoll", id) end)
+                        task.wait(0.1)
+                        if not state.AutoThrow or ctx.isUnloaded() or activeThrowSid ~= id or returningSid == id then break end
+                        pcall(function() ThrowEvent:FireServer("ResultShown", id) end)
+                        task.wait(0.1)
+                        if not state.AutoThrow or ctx.isUnloaded() or activeThrowSid ~= id or returningSid == id then break end
+                        pcall(function() ThrowEvent:FireServer("ThrowAgain", id) end)
+                        task.wait(0.35)
+                    end
                 end)
             elseif evName == "PrepareReturn" then
+                returningSid = id
                 pcall(function() ThrowEvent:FireServer("ReturnCovered", id) end)
             elseif evName == "Return" then
+                returningSid = id
                 pcall(function() ThrowEvent:FireServer("ReturnArrived", id) end)
             elseif evName == "End" then
                 if activeThrowSid == id then
@@ -5012,7 +5018,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.9.0"
+    local HUB_VERSION = "v2.9.1"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
