@@ -4306,6 +4306,7 @@ modules.games[10774224502] = function(ctx)
         AutoPlaceBest = false,
         AutoSellWeak = false,
         ShowDropModal = true,
+        SilentThrow = false,
     }
 
     local cfg = {
@@ -4363,10 +4364,54 @@ modules.games[10774224502] = function(ctx)
     local throwStartedAt = 0
     local activeThrowCycle = false
     local getPeakThrowTime
+    local disabledThrowConns = {}
+    local myThrowCallback = nil
+
+    local function setSilentThrow(enabled)
+        if enabled then
+            table.clear(disabledThrowConns)
+            if type(getconnections) == "function" and ThrowEvent and ThrowEvent:IsA("RemoteEvent") then
+                local ok, list = pcall(getconnections, ThrowEvent.OnClientEvent)
+                if ok and type(list) == "table" then
+                    for _, conn in ipairs(list) do
+                        local isOurs = (conn == throwConn) or (myThrowCallback and conn.Function == myThrowCallback)
+                        if not isOurs then
+                            local dOk = pcall(function() conn:Disable() end)
+                            if dOk then
+                                table.insert(disabledThrowConns, conn)
+                            end
+                        end
+                    end
+                end
+            end
+            pcall(function()
+                local cam = Workspace.CurrentCamera
+                if cam then
+                    cam.CameraType = Enum.CameraType.Custom
+                end
+            end)
+            local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+            if pgui then
+                for _, gName in ipairs({ "ThrowHUD", "ThrowLetterbox", "ThrowTransition", "RevealHUD", "ThrowControlsHUD", "ThrowFlightAir" }) do
+                    local g = pgui:FindFirstChild(gName)
+                    if g and g:IsA("ScreenGui") then
+                        g.Enabled = false
+                    end
+                end
+            end
+            log("THROW", string.format("Silent Throw enabled (disabled %d game listeners)", #disabledThrowConns))
+        else
+            for _, conn in ipairs(disabledThrowConns) do
+                pcall(function() conn:Enable() end)
+            end
+            table.clear(disabledThrowConns)
+            log("THROW", "Silent Throw disabled (restored game listeners)")
+        end
+    end
 
     local throwConn, trainConn
     if ThrowEvent and ThrowEvent:IsA("RemoteEvent") then
-        throwConn = ThrowEvent.OnClientEvent:Connect(function(...)
+        myThrowCallback = function(...)
             local evName = tostring(select(1, ...))
             local id = extractNumericId(...)
             local mStart = extractEpochTimestamp(...)
@@ -4448,7 +4493,8 @@ modules.games[10774224502] = function(ctx)
                 end
                 log("THROW", "Session ended sid=" .. tostring(id))
             end
-        end)
+        end
+        throwConn = ThrowEvent.OnClientEvent:Connect(myThrowCallback)
     end
     local activeTrainSid = nil
     local trainSessionStart = 0
@@ -4708,6 +4754,15 @@ modules.games[10774224502] = function(ctx)
         CurrentValue = true,
         Flag = "TAD_ShowDropModal",
         Callback = function(v) state.ShowDropModal = v end,
+    })
+    MainTab:CreateToggle({
+        Name = "Silent Throw (No Cutscene / Free Cam)",
+        CurrentValue = false,
+        Flag = "TAD_SilentThrow",
+        Callback = function(v)
+            state.SilentThrow = v
+            setSilentThrow(v)
+        end,
     })
     MainTab:CreateButton({
         Name = "Set Throw Spot (Current Pos)",
@@ -5194,6 +5249,7 @@ modules.games[10774224502] = function(ctx)
 
     ctx.registerCleanup(function()
         for k in pairs(state) do state[k] = false end
+        pcall(setSilentThrow, false)
         if throwConn then throwConn:Disconnect() end
         if trainConn then trainConn:Disconnect() end
         if unitAddedConn then unitAddedConn:Disconnect() end
@@ -5221,7 +5277,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.11.1"
+    local HUB_VERSION = "v2.12.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
