@@ -5,6 +5,7 @@
 --   [10774906753] Anime Zombie Survival (Lobby & Round)
 --   [10774948213] Zombie Defense (Blaster)
 --   [10775817418] Fight 999999 Noobs
+--   [10774224502] Throw Anime Dice
 -- GitHub one-liner:
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()
 
@@ -4255,6 +4256,416 @@ modules.games[10775817418] = function(ctx)
     end)
 end
 
+modules.games[10774224502] = function(ctx)
+    local LocalPlayer = ctx.LocalPlayer
+    local ReplicatedStorage = ctx.ReplicatedStorage
+    local MainTab = ctx.MainTab
+    local Window = ctx.Window
+    local Workspace = game:GetService("Workspace")
+    local HttpService = game:GetService("HttpService")
+
+    local function getRemote(name)
+        return ReplicatedStorage:FindFirstChild(name)
+    end
+
+    local ThrowEvent = getRemote("ThrowEvent")
+    local TrainingEvent = getRemote("TrainingEvent")
+    local TrainingUpgradeEvent = getRemote("TrainingUpgradeEvent")
+    local DiceShopEvent = getRemote("DiceShopEvent")
+    local PenUpgradeEvent = getRemote("PenUpgradeEvent")
+    local IndexClaimEvent = getRemote("IndexClaimEvent")
+    local UnitBackpackEvent = getRemote("UnitBackpackEvent")
+    local UnitSellEvent = getRemote("UnitSellEvent")
+    local FreeRewardEvent = getRemote("FreeRewardEvent")
+    local LuckyThrowEvent = getRemote("LuckyThrowEvent")
+    local BeginnerQuestEvent = getRemote("BeginnerQuestEvent")
+
+    local Shared = ReplicatedStorage:FindFirstChild("Shared")
+    local function safeRequire(name)
+        local mod = Shared and Shared:FindFirstChild(name)
+        if mod and mod:IsA("ModuleScript") then
+            local ok, res = pcall(require, mod)
+            if ok then return res end
+        end
+        return nil
+    end
+
+    local DiceCatalog = safeRequire("DiceCatalog")
+    local PlotBounds = safeRequire("PlotBounds")
+
+    local state = {
+        AutoThrow = false,
+        AutoTrain = false,
+        AutoTrainUpgrade = false,
+        AutoClaimIndex = false,
+        AutoBuyDice = false,
+        AutoUpgradePen = false,
+        AutoPlaceBest = false,
+        AutoSellWeak = false,
+    }
+
+    local cfg = {
+        ThrowDelay = 0.15,
+        TrainDelay = 0.15,
+        ProgressionInterval = 2.0,
+        UnitManageInterval = 1.5,
+        MinIncomeToKeep = 50,
+    }
+
+    local latestThrowId = nil
+    local throwIdUpdatedAt = 0
+    local latestTrainId = nil
+    local trainIdUpdatedAt = 0
+
+    local function extractNumericId(...)
+        for i = 1, select("#", ...) do
+            local v = select(i, ...)
+            if type(v) == "number" and v > 0 and v < 1e9 then
+                return v
+            elseif type(v) == "table" then
+                for _, tv in pairs(v) do
+                    if type(tv) == "number" and tv > 0 and tv < 1e9 then
+                        return tv
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local throwConn, trainConn
+    if ThrowEvent and ThrowEvent:IsA("RemoteEvent") then
+        throwConn = ThrowEvent.OnClientEvent:Connect(function(...)
+            local id = extractNumericId(...)
+            if id then
+                latestThrowId = id
+                throwIdUpdatedAt = os.clock()
+            end
+        end)
+    end
+    if TrainingEvent and TrainingEvent:IsA("RemoteEvent") then
+        trainConn = TrainingEvent.OnClientEvent:Connect(function(...)
+            local id = extractNumericId(...)
+            if id then
+                latestTrainId = id
+                trainIdUpdatedAt = os.clock()
+            end
+        end)
+    end
+
+    local function getMyPlot()
+        local idx = LocalPlayer:GetAttribute("PlotIndex")
+        if type(idx) == "number" then
+            local p = Workspace:FindFirstChild("Plot" .. tostring(idx))
+            if p then return p end
+        end
+        for i = 1, 5 do
+            local p = Workspace:FindFirstChild("Plot" .. i)
+            if p and p:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+                return p
+            end
+        end
+        return nil
+    end
+
+    local function computePlacementPos(plot, slotIndex)
+        if PlotBounds and type(PlotBounds.read) == "function" then
+            local ok, bounds = pcall(PlotBounds.read, plot)
+            if ok and type(bounds) == "table" and bounds.frame and bounds.size then
+                local cols = 4
+                local row = math.floor((slotIndex - 1) / cols)
+                local col = (slotIndex - 1) % cols
+                local halfX = math.max(1, (bounds.size.X * 0.5) - 4)
+                local halfZ = math.max(1, (bounds.size.Z * 0.5) - 4)
+                local offsetX = -halfX + (col / math.max(1, cols - 1)) * (halfX * 2)
+                local offsetZ = -halfZ + ((row % 5) / 4) * (halfZ * 2)
+                local worldPos = bounds.frame:PointToWorldSpace(Vector3.new(offsetX, 0, offsetZ))
+                return Vector3.new(worldPos.X, bounds.frame.Position.Y + 0.6, worldPos.Z)
+            end
+        end
+        local ground = plot and plot:FindFirstChild("PlotGround")
+        if ground and ground:IsA("BasePart") then
+            local angle = slotIndex * 0.8
+            local r = 4 + (slotIndex % 4) * 3
+            return ground.Position + Vector3.new(math.cos(angle) * r, ground.Size.Y * 0.5 + 0.5, math.sin(angle) * r)
+        end
+        return Vector3.new(-66, 0.5, -26)
+    end
+
+    -- MainTab: Automation
+    MainTab:CreateSection("Throw & Train Automation")
+    MainTab:CreateToggle({
+        Name = "Auto Throw (Fast Skip)",
+        CurrentValue = false,
+        Flag = "TAD_AutoThrow",
+        Callback = function(v) state.AutoThrow = v end,
+    })
+    MainTab:CreateSlider({
+        Name = "Throw Step Delay (s)",
+        Range = { 0.03, 1.0 },
+        Increment = 0.01,
+        CurrentValue = cfg.ThrowDelay,
+        Flag = "TAD_ThrowDelay",
+        Callback = function(v) cfg.ThrowDelay = v end,
+    })
+    MainTab:CreateToggle({
+        Name = "Auto Train + Bonus",
+        CurrentValue = false,
+        Flag = "TAD_AutoTrain",
+        Callback = function(v) state.AutoTrain = v end,
+    })
+    MainTab:CreateSlider({
+        Name = "Train Step Delay (s)",
+        Range = { 0.03, 1.0 },
+        Increment = 0.01,
+        CurrentValue = cfg.TrainDelay,
+        Flag = "TAD_TrainDelay",
+        Callback = function(v) cfg.TrainDelay = v end,
+    })
+    MainTab:CreateToggle({
+        Name = "Auto Upgrade Training Bar",
+        CurrentValue = false,
+        Flag = "TAD_AutoTrainUpgrade",
+        Callback = function(v) state.AutoTrainUpgrade = v end,
+    })
+
+    -- Progression & Units Tab
+    local ProgUnitsTab = Window:CreateTab("Progression & Units", 4483362458)
+    ProgUnitsTab:CreateSection("Progression")
+    ProgUnitsTab:CreateToggle({
+        Name = "Auto Claim Index (ClaimAll)",
+        CurrentValue = false,
+        Flag = "TAD_AutoClaimIndex",
+        Callback = function(v) state.AutoClaimIndex = v end,
+    })
+    ProgUnitsTab:CreateToggle({
+        Name = "Auto Buy Next Dice",
+        CurrentValue = false,
+        Flag = "TAD_AutoBuyDice",
+        Callback = function(v) state.AutoBuyDice = v end,
+    })
+    ProgUnitsTab:CreateToggle({
+        Name = "Auto Upgrade Pen",
+        CurrentValue = false,
+        Flag = "TAD_AutoUpgradePen",
+        Callback = function(v) state.AutoUpgradePen = v end,
+    })
+    ProgUnitsTab:CreateButton({
+        Name = "Claim Index All",
+        Callback = function()
+            if IndexClaimEvent then pcall(function() IndexClaimEvent:FireServer("ClaimAll") end) end
+        end,
+    })
+    ProgUnitsTab:CreateButton({
+        Name = "Claim Free Reward",
+        Callback = function()
+            if FreeRewardEvent then pcall(function() FreeRewardEvent:FireServer("Claim") end) end
+        end,
+    })
+    ProgUnitsTab:CreateButton({
+        Name = "Claim Lucky Throw",
+        Callback = function()
+            if LuckyThrowEvent then pcall(function() LuckyThrowEvent:FireServer("Claim") end) end
+        end,
+    })
+    ProgUnitsTab:CreateButton({
+        Name = "Claim Beginner Quest",
+        Callback = function()
+            if BeginnerQuestEvent then pcall(function() BeginnerQuestEvent:FireServer("Claim") end) end
+        end,
+    })
+
+    ProgUnitsTab:CreateSection("Units")
+    ProgUnitsTab:CreateToggle({
+        Name = "Auto Place Best Units",
+        CurrentValue = false,
+        Flag = "TAD_AutoPlaceBest",
+        Callback = function(v) state.AutoPlaceBest = v end,
+    })
+    ProgUnitsTab:CreateSlider({
+        Name = "Min Income To Keep",
+        Range = { 0, 10000 },
+        Increment = 10,
+        CurrentValue = cfg.MinIncomeToKeep,
+        Flag = "TAD_MinIncomeToKeep",
+        Callback = function(v) cfg.MinIncomeToKeep = v end,
+    })
+    ProgUnitsTab:CreateToggle({
+        Name = "Auto Sell Below Threshold",
+        CurrentValue = false,
+        Flag = "TAD_AutoSellWeak",
+        Callback = function(v) state.AutoSellWeak = v end,
+    })
+
+    -- Worker Loops
+    task.spawn(function()
+        local fallbackSeq = 1300
+        while not ctx.isUnloaded() do
+            if state.AutoThrow and ThrowEvent then
+                local reqAt = os.clock()
+                pcall(function() ThrowEvent:FireServer("RequestEntry") end)
+
+                local waitEnd = os.clock() + 0.45
+                while not ctx.isUnloaded() and state.AutoThrow and throwIdUpdatedAt < reqAt and os.clock() < waitEnd do
+                    task.wait(0.03)
+                end
+
+                if ctx.isUnloaded() or not state.AutoThrow then continue end
+
+                local sid = latestThrowId
+                if not sid then
+                    fallbackSeq += 1
+                    sid = fallbackSeq
+                end
+
+                local d = cfg.ThrowDelay
+                pcall(function() ThrowEvent:FireServer("EnterCovered", sid) end)
+                task.wait(d)
+                if ctx.isUnloaded() or not state.AutoThrow then continue end
+
+                pcall(function() ThrowEvent:FireServer("Throw", sid, Workspace:GetServerTimeNow()) end)
+                task.wait(d)
+                if ctx.isUnloaded() or not state.AutoThrow then continue end
+
+                pcall(function() ThrowEvent:FireServer("Released", sid) end)
+                task.wait(d)
+                pcall(function() ThrowEvent:FireServer("Skip", sid) end)
+                task.wait(d)
+                pcall(function() ThrowEvent:FireServer("ReturnCovered", sid) end)
+                task.wait(d)
+                pcall(function() ThrowEvent:FireServer("ReturnArrived", sid) end)
+                task.wait(d)
+            else
+                task.wait(0.2)
+            end
+        end
+    end)
+
+    task.spawn(function()
+        local fallbackTrainId = 500
+        while not ctx.isUnloaded() do
+            if state.AutoTrain and TrainingEvent then
+                local sid = latestTrainId
+                if not sid then
+                    fallbackTrainId += 1
+                    sid = fallbackTrainId
+                end
+                local d = cfg.TrainDelay
+                pcall(function() TrainingEvent:FireServer("Covered", sid) end)
+                task.wait(d)
+                if ctx.isUnloaded() or not state.AutoTrain then continue end
+
+                pcall(function() TrainingEvent:FireServer("Bonus", sid, 1) end)
+                task.wait(d)
+                pcall(function() TrainingEvent:FireServer("Stop", sid) end)
+                task.wait(d)
+                pcall(function() TrainingEvent:FireServer("StopCovered", sid) end)
+                task.wait(d)
+            else
+                task.wait(0.2)
+            end
+        end
+    end)
+
+    task.spawn(function()
+        local sortedDice = nil
+        if DiceCatalog and type(DiceCatalog.entries) == "table" then
+            sortedDice = {}
+            for _, entry in ipairs(DiceCatalog.entries) do
+                table.insert(sortedDice, entry)
+            end
+            table.sort(sortedDice, function(a, b)
+                return (a.order or 0) < (b.order or 0)
+            end)
+        end
+
+        while not ctx.isUnloaded() do
+            if state.AutoTrainUpgrade and TrainingUpgradeEvent then
+                local plot = getMyPlot()
+                local bar = plot and plot:FindFirstChild("PowerUpgradeBar")
+                if bar then
+                    pcall(function() TrainingUpgradeEvent:FireServer(bar, 1) end)
+                end
+            end
+
+            if state.AutoClaimIndex and IndexClaimEvent then
+                pcall(function() IndexClaimEvent:FireServer("ClaimAll") end)
+            end
+
+            if state.AutoBuyDice and DiceShopEvent and sortedDice then
+                for _, entry in ipairs(sortedDice) do
+                    if entry.id and not LocalPlayer:GetAttribute("OwnsDice_" .. tostring(entry.id)) then
+                        pcall(function() DiceShopEvent:FireServer(entry.id) end)
+                        break
+                    end
+                end
+            end
+
+            if state.AutoUpgradePen and PenUpgradeEvent then
+                pcall(function() PenUpgradeEvent:FireServer() end)
+            end
+
+            task.wait(cfg.ProgressionInterval)
+        end
+    end)
+
+    task.spawn(function()
+        while not ctx.isUnloaded() do
+            local unitsFolder = LocalPlayer:FindFirstChild("Units")
+            if unitsFolder then
+                local units = {}
+                local equippedCount = 0
+                for _, u in ipairs(unitsFolder:GetChildren()) do
+                    local inc = u:GetAttribute("IncomePerSecond") or 0
+                    local eq = u:GetAttribute("Equipped") == true
+                    if eq then equippedCount += 1 end
+                    table.insert(units, {
+                        uuid = u.Name,
+                        income = inc,
+                        equipped = eq,
+                    })
+                end
+
+                if state.AutoPlaceBest and UnitBackpackEvent then
+                    local plot = getMyPlot()
+                    local limit = LocalPlayer:GetAttribute("EquipLimit") or 8
+                    if plot and equippedCount < limit then
+                        table.sort(units, function(a, b) return a.income > b.income end)
+                        local slot = equippedCount + 1
+                        for _, u in ipairs(units) do
+                            if slot > limit then break end
+                            if not u.equipped then
+                                local pos = computePlacementPos(plot, slot)
+                                pcall(function() UnitBackpackEvent:FireServer("Place", u.uuid, pos) end)
+                                slot += 1
+                                task.wait(0.15)
+                            end
+                        end
+                    end
+                end
+
+                if state.AutoSellWeak and UnitSellEvent then
+                    for _, u in ipairs(units) do
+                        if not u.equipped and u.income < cfg.MinIncomeToKeep then
+                            local txId = HttpService:GenerateGUID(false)
+                            pcall(function() UnitSellEvent:FireServer("SellFromUnits", u.uuid, txId, { u.uuid }) end)
+                            task.wait(0.15)
+                        end
+                    end
+                end
+            end
+
+            task.wait(cfg.UnitManageInterval)
+        end
+    end)
+
+    ctx.registerCleanup(function()
+        for k in pairs(state) do state[k] = false end
+        if throwConn then throwConn:Disconnect() end
+        if trainConn then trainConn:Disconnect() end
+    end)
+end
+
 -- Initialize ReconDB bridge immediately
 pcall(modules.db_bridge)
 
@@ -4293,6 +4704,7 @@ do
         [10774906753] = { name = "Anime Zombie Survival", key = 10774906753 },
         [10774948213] = { name = "Zombie Defense (Blaster)", key = 10774948213 },
         [10775817418] = { name = "Fight 999999 Noobs", key = 10775817418 },
+        [10774224502] = { name = "Throw Anime Dice", key = 10774224502 },
     }
 
     local detected = GAME_REGISTRY[game.GameId]
@@ -4306,6 +4718,8 @@ do
             detected = GAME_REGISTRY[10774948213]
         elseif ReplicatedStorage:FindFirstChild("Shared") and ReplicatedStorage.Shared:FindFirstChild("Remotes") and ReplicatedStorage.Shared.Remotes:FindFirstChild("UseAbility") then
             detected = GAME_REGISTRY[10775817418]
+        elseif ReplicatedStorage:FindFirstChild("ThrowEvent") and ReplicatedStorage:FindFirstChild("DiceShopEvent") then
+            detected = GAME_REGISTRY[10774224502]
         end
     end
 
