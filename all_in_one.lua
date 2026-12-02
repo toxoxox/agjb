@@ -4450,13 +4450,36 @@ modules.games[10774224502] = function(ctx)
             end
         end)
     end
+    local activeTrainSid = nil
+    local trainSessionStart = 0
+
     if TrainingEvent and TrainingEvent:IsA("RemoteEvent") then
         trainConn = TrainingEvent.OnClientEvent:Connect(function(...)
+            local evName = tostring(select(1, ...))
             local id = extractNumericId(...)
+            local arg3 = select(3, ...)
             if id then
                 latestTrainId = id
                 trainIdUpdatedAt = os.clock()
-                log("TRAIN_EV", "sid=" .. tostring(id))
+                if id ~= activeTrainSid then
+                    activeTrainSid = id
+                    trainSessionStart = os.clock()
+                    if state.AutoTrain and not ctx.isUnloaded() then
+                        pcall(function() TrainingEvent:FireServer("Covered", id) end)
+                    end
+                end
+                log("TRAIN_EV", string.format("ev=%s sid=%s%s", evName, tostring(id), arg3 ~= nil and (" arg3=" .. tostring(arg3)) or ""))
+                if state.AutoTrain and not ctx.isUnloaded() then
+                    if string.find(string.lower(evName), "bonus") then
+                        local bIdx = type(arg3) == "number" and arg3 or math.max(1, math.floor((os.clock() - trainSessionStart) / ((Config and Config.Training and Config.Training.BonusInterval) or 5)) + 1)
+                        pcall(function() TrainingEvent:FireServer("Bonus", id, bIdx) end)
+                        log("TRAIN", string.format("Instant Bonus x2 sid=%s idx=%d", tostring(id), bIdx))
+                    elseif string.find(string.lower(evName), "stop") or string.find(string.lower(evName), "end") then
+                        if activeTrainSid == id then
+                            activeTrainSid = nil
+                        end
+                    end
+                end
             end
         end)
     end
@@ -4836,8 +4859,8 @@ modules.games[10774224502] = function(ctx)
     end)
 
     task.spawn(function()
+        local lastLoggedIdx = 0
         local lastTrainSessionId = nil
-        local bonusIdx = 0
         while not ctx.isUnloaded() do
             if state.AutoTrain and TrainingEvent then
                 if priorityAction ~= nil or tpBusy then
@@ -4856,26 +4879,36 @@ modules.games[10774224502] = function(ctx)
                     end
                 end
 
-                local sid = latestTrainId
+                local sid = activeTrainSid or latestTrainId
                 if sid then
                     if sid ~= lastTrainSessionId then
                         lastTrainSessionId = sid
-                        bonusIdx = 0
+                        lastLoggedIdx = 0
+                        if trainSessionStart == 0 then
+                            trainSessionStart = os.clock()
+                        end
                         pcall(function() TrainingEvent:FireServer("Covered", sid) end)
                         log("TRAIN", "Started session sid=" .. tostring(sid))
                     end
-                    bonusIdx += 1
-                    pcall(function() TrainingEvent:FireServer("Bonus", sid, bonusIdx) end)
-                    if bonusIdx % 5 == 0 then
-                        log("TRAIN", string.format("Bonus x2 fired sid=%s idx=%d", tostring(sid), bonusIdx))
+                    local bonusInterval = (Config and Config.Training and Config.Training.BonusInterval) or 5
+                    local elapsed = math.max(0, os.clock() - trainSessionStart)
+                    local idx = math.max(1, math.floor(elapsed / bonusInterval) + 1)
+                    pcall(function() TrainingEvent:FireServer("Bonus", sid, idx) end)
+                    if idx > 1 then
+                        pcall(function() TrainingEvent:FireServer("Bonus", sid, idx - 1) end)
+                    end
+                    if idx ~= lastLoggedIdx then
+                        lastLoggedIdx = idx
+                        log("TRAIN", string.format("Synced Bonus x2 sid=%s idx=%d", tostring(sid), idx))
                     end
                 end
-                task.wait(math.max(0.15, cfg.TrainDelay))
+                task.wait(0.5)
             else
                 if lastTrainSessionId and TrainingEvent then
                     local sid = lastTrainSessionId
                     lastTrainSessionId = nil
-                    bonusIdx = 0
+                    activeTrainSid = nil
+                    lastLoggedIdx = 0
                     pcall(function() TrainingEvent:FireServer("Stop", sid) end)
                     pcall(function() TrainingEvent:FireServer("StopCovered", sid) end)
                     log("TRAIN", "Stopped session sid=" .. tostring(sid))
@@ -5169,7 +5202,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.10.0"
+    local HUB_VERSION = "v2.11.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
