@@ -4719,7 +4719,7 @@ modules.games[10774224502] = function(ctx)
                 end
                 activeThrowCycle = true
 
-                local zoneCf = customThrowCFrame
+                local zoneCf = customThrowCFrame or toGroundCFrame(getThrowZoneCFrame())
                 local root = getRoot()
                 if zoneCf and root and (root.Position - zoneCf.Position).Magnitude > 6 then
                     pivotTo(zoneCf)
@@ -4743,7 +4743,8 @@ modules.games[10774224502] = function(ctx)
                     activeThrowCycle = false
                     if os.clock() - lastWarnAt > 5 then
                         lastWarnAt = os.clock()
-                        log("THROW", "Waiting for server session ID (stand in Throw Zone or click Set Throw Spot)")
+                        local zStr = zoneCf and string.format("(%.1f, %.1f, %.1f)", zoneCf.Position.X, zoneCf.Position.Y, zoneCf.Position.Z) or "nil"
+                        log("THROW", "Waiting for server session ID (zone=" .. zStr .. ")")
                     end
                     task.wait(0.5)
                     continue
@@ -4986,7 +4987,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.5.0"
+    local HUB_VERSION = "v2.5.1"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
