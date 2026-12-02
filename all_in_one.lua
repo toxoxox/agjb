@@ -4747,6 +4747,31 @@ do
     local cleanups = {}
     local gameLabel = liveGameName or (detected and detected.name) or "Unsupported Game"
 
+    local LogService = cloneref(game:GetService("LogService"))
+    local runtimeLogs = {}
+    local logStart = os.clock()
+    local function addRuntimeLog(tag, msg)
+        local line = string.format("[+%.2fs][%s] %s", os.clock() - logStart, tostring(tag), tostring(msg))
+        table.insert(runtimeLogs, line)
+        if #runtimeLogs > 250 then
+            table.remove(runtimeLogs, 1)
+        end
+    end
+    addRuntimeLog("INIT", string.format("GameId=%d | PlaceId=%d | Label=%s | Player=%s", game.GameId, game.PlaceId, gameLabel, LocalPlayer.Name))
+    local logConn = LogService.MessageOut:Connect(function(message, messageType)
+        if unloaded then return end
+        local tag = "OUT"
+        if messageType == Enum.MessageType.MessageInfo then
+            tag = "INFO"
+        elseif messageType == Enum.MessageType.MessageWarning then
+            tag = "WARN"
+        elseif messageType == Enum.MessageType.MessageError then
+            tag = "ERR"
+        end
+        addRuntimeLog(tag, message)
+    end)
+    table.insert(cleanups, function() logConn:Disconnect() end)
+
     local Window = Rayfield:CreateWindow({
         Name = "Tox Hub | " .. gameLabel,
         LoadingTitle = "Tox Hub",
@@ -4916,6 +4941,27 @@ do
         Callback = function()
             modules.db_bridge()
             Rayfield:Notify({ Title = "ReconDB", Content = "getgenv().ReconDB initialized.", Duration = 3 })
+        end,
+    })
+
+    ToolsTab:CreateSection("Runtime Debug Log")
+    ToolsTab:CreateButton({
+        Name = "Copy Runtime Log (Send to AI)",
+        Callback = function()
+            local text = table.concat(runtimeLogs, "\n")
+            setclipboard(text)
+            if getgenv and getgenv().ReconDB and type(getgenv().ReconDB.Send) == "function" then
+                pcall(getgenv().ReconDB.Send, "runtime_log", "dump", text)
+            end
+            Rayfield:Notify({ Title = "Runtime Log Copied", Content = string.format("%d lines copied to clipboard.", #runtimeLogs), Duration = 3 })
+        end,
+    })
+    ToolsTab:CreateButton({
+        Name = "Clear Runtime Log",
+        Callback = function()
+            table.clear(runtimeLogs)
+            addRuntimeLog("CLEAR", "Log cleared by user")
+            Rayfield:Notify({ Title = "Runtime Log", Content = "Cleared.", Duration = 2 })
         end,
     })
 
