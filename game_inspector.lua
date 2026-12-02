@@ -29,12 +29,73 @@ if getgenv and getgenv()._GameInspectorUnload then
 end
 
 local unloaded = false
+local probeConns = {}
 local reportSections = {
     Remotes = {},
     Entities = {},
     Configs = {},
     Prober = {},
+    DeepProbe = {},
 }
+
+local function disconnectProbeConns()
+    for _, conn in ipairs(probeConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(probeConns)
+end
+
+local function ser(v, depth, maxKeys)
+    depth = depth or 0
+    maxKeys = maxKeys or 25
+    local t = typeof(v)
+    if t == "nil" then
+        return "nil"
+    elseif t == "boolean" or t == "number" then
+        return tostring(v)
+    elseif t == "string" then
+        return string.format("%q", v)
+    elseif t == "Vector3" then
+        return string.format("Vector3(%.2f, %.2f, %.2f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p = v.Position
+        return string.format("CFrame(%.2f, %.2f, %.2f)", p.X, p.Y, p.Z)
+    elseif t == "Instance" then
+        return "<Instance:" .. v:GetFullName() .. ">"
+    elseif t == "function" then
+        return "<fn>"
+    elseif t == "table" then
+        if depth >= 3 then
+            return "{...}"
+        end
+        local parts = {}
+        local count = 0
+        for k, val in pairs(v) do
+            count += 1
+            if count > maxKeys then
+                table.insert(parts, "...")
+                break
+            end
+            local ks = type(k) == "string" and k or ("[" .. ser(k, depth + 1, maxKeys) .. "]")
+            table.insert(parts, ks .. " = " .. ser(val, depth + 1, maxKeys))
+        end
+        return "{ " .. table.concat(parts, ", ") .. " }"
+    else
+        return "<" .. t .. ":" .. tostring(v) .. ">"
+    end
+end
+
+local function serList(...)
+    local n = select("#", ...)
+    if n == 0 then
+        return "(no args)"
+    end
+    local parts = {}
+    for i = 1, n do
+        table.insert(parts, ser(select(i, ...), 0))
+    end
+    return table.concat(parts, ", ")
+end
 
 local function getPath(inst)
     if typeof(inst) ~= "Instance" then return tostring(inst) end
@@ -275,6 +336,107 @@ local function runRemoteProbe(remoteList)
     return table.concat(lines, "\n")
 end
 
+local function runDeepProbe(remoteList)
+    disconnectProbeConns()
+    local lines = {}
+    local startTime = os.clock()
+    local lp = Players.LocalPlayer
+
+    table.insert(lines, "-- LocalPlayer --")
+    table.insert(lines, string.format("Name: %s | UserId: %s", lp.Name, tostring(lp.UserId)))
+    table.insert(lines, "Attributes: " .. ser(lp:GetAttributes(), 0, 35))
+
+    table.insert(lines, "\n-- LocalPlayer Children --")
+    for _, child in ipairs(lp:GetChildren()) do
+        table.insert(lines, string.format("  %s [%s]", child.Name, child.ClassName))
+        if child:IsA("Folder") or child:IsA("Configuration") then
+            local subs = child:GetChildren()
+            local limit = math.min(#subs, 10)
+            for i = 1, limit do
+                local sub = subs[i]
+                local extra = sub:IsA("ValueBase") and (" = " .. ser(sub.Value, 0)) or (" Attrs=" .. ser(sub:GetAttributes(), 0))
+                table.insert(lines, string.format("    %s [%s]%s", sub.Name, sub.ClassName, extra))
+            end
+            if #subs > 10 then
+                table.insert(lines, string.format("    ... (%d total)", #subs))
+            end
+        end
+    end
+
+    table.insert(lines, "\n-- Owned Plot/Base Auto-Detection --")
+    local matchedPlots = 0
+    for _, inst in ipairs(workspace:GetChildren()) do
+        local attrs = inst:GetAttributes()
+        local isOwned = false
+        for _, val in pairs(attrs) do
+            if val == lp.UserId or val == lp.Name then
+                isOwned = true
+                break
+            end
+        end
+        if isOwned then
+            matchedPlots += 1
+            table.insert(lines, string.format("  Matched: %s [%s] Attrs=%s", inst.Name, inst.ClassName, ser(attrs, 0)))
+            for _, sub in ipairs(inst:GetChildren()) do
+                table.insert(lines, string.format("    %s [%s] Attrs=%s", sub.Name, sub.ClassName, ser(sub:GetAttributes(), 0)))
+            end
+        end
+    end
+    if matchedPlots == 0 then
+        table.insert(lines, "  (No Workspace child matched LocalPlayer.UserId or LocalPlayer.Name)")
+    end
+
+    table.insert(lines, "\n-- PlayerGui ScreenGuis --")
+    local pgui = lp:FindFirstChild("PlayerGui")
+    if pgui then
+        local guiNames = {}
+        for _, g in ipairs(pgui:GetChildren()) do
+            if g:IsA("ScreenGui") then
+                table.insert(guiNames, g.Name .. "(Enabled=" .. tostring(g.Enabled) .. ")")
+            end
+        end
+        table.insert(lines, "  " .. (#guiNames > 0 and table.concat(guiNames, ", ") or "(none)"))
+    else
+        table.insert(lines, "  (PlayerGui missing)")
+    end
+
+    table.insert(lines, "\n-- Live OnClientEvent Capture (cap: 10/remote, 60 total) --")
+    local totalEvents = 0
+    local perRemoteCount = {}
+    local hookedCount = 0
+    for _, rEntry in ipairs(remoteList) do
+        local inst = rEntry.Instance
+        if inst and inst:IsA("RemoteEvent") then
+            hookedCount += 1
+            local rName = inst.Name
+            local conn = inst.OnClientEvent:Connect(function(...)
+                if unloaded or totalEvents >= 60 then return end
+                local c = (perRemoteCount[rName] or 0) + 1
+                if c > 10 then return end
+                perRemoteCount[rName] = c
+                totalEvents += 1
+                local dt = os.clock() - startTime
+                table.insert(lines, string.format("[EVENT +%.2fs] %s: %s", dt, rName, serList(...)))
+                if c == 10 then
+                    table.insert(lines, string.format("[CAP] %s reached 10-event cap", rName))
+                elseif totalEvents == 60 then
+                    table.insert(lines, "[CAP] Total 60-event cap reached")
+                end
+                local text = table.concat(lines, "\n")
+                tabTexts.DeepProbe = text
+                if activeTab == "DeepProbe" then
+                    OutBox.Text = text
+                end
+            end)
+            table.insert(probeConns, conn)
+        end
+    end
+    table.insert(lines, string.format("Hooked %d RemoteEvent(s). Perform actions in-game to capture events.", hookedCount))
+
+    reportSections.DeepProbe = lines
+    return table.concat(lines, "\n")
+end
+
 -- UI Construction
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "GInsp_" .. tostring(math.random(10000, 99999))
@@ -342,12 +504,13 @@ TabBar.Position = UDim2.new(0, 8, 0, 42)
 TabBar.BackgroundTransparency = 1
 TabBar.Parent = Main
 
-local tabNames = { "Remotes", "Entities", "Configs", "Prober" }
+local tabNames = { "Remotes", "Entities", "Configs", "Prober", "DeepProbe" }
 local tabTexts = {
     Remotes = "-- Click 'Run Full Scan' to start",
     Entities = "-- Click 'Run Full Scan' to start",
     Configs = "-- Click 'Run Full Scan' to start",
     Prober = "-- Click 'Run Full Scan' to probe",
+    DeepProbe = "-- Click 'Run Full Scan' to run Deep Probe & hook OnClientEvent",
 }
 local activeTab = "Remotes"
 local tabButtons = {}
@@ -412,6 +575,9 @@ ScanBtn.MouseButton1Click:Connect(function()
         ScanBtn.Text = "Probing..."
         tabTexts.Prober = runRemoteProbe(remoteList)
 
+        ScanBtn.Text = "Deep Probe..."
+        tabTexts.DeepProbe = runDeepProbe(remoteList)
+
         selectTab(activeTab)
         if not unloaded then
             ScanBtn.Text = "Run Full Scan"
@@ -425,6 +591,7 @@ CopyReportBtn.MouseButton1Click:Connect(function()
         "=== ENTITIES & INTERACTABLES ===\n" .. tabTexts.Entities,
         "=== CONFIGS & GC TABLES ===\n" .. tabTexts.Configs,
         "=== PROBER ===\n" .. tabTexts.Prober,
+        "=== DEEP PROBE & LIVE EVENTS ===\n" .. tabTexts.DeepProbe,
     }, "\n\n")
     setclipboard(full)
     CopyReportBtn.Text = "Copied!"
@@ -464,6 +631,7 @@ end)
 local function unload()
     if unloaded then return end
     unloaded = true
+    disconnectProbeConns()
     if c1 then c1:Disconnect() end
     if c2 then c2:Disconnect() end
     if c3 then c3:Disconnect() end
