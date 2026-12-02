@@ -4703,37 +4703,46 @@ modules.games[10774224502] = function(ctx)
     end)
 
     task.spawn(function()
-        local fallbackTrainId = 500
+        local lastTrainSessionId = nil
+        local bonusIdx = 0
         while not ctx.isUnloaded() do
             if state.AutoTrain and TrainingEvent then
                 local plot = getMyPlot()
                 local bar = plot and plot:FindFirstChild("PowerUpgradeBar")
                 local root = getRoot()
-                if bar and root then
-                    local barCf = bar:GetPivot() * CFrame.new(0, 3, 4)
+                local trainingActive = LocalPlayer:GetAttribute("TrainingActive") == true
+                if not trainingActive and bar and root then
+                    local barCf = bar:GetPivot() * CFrame.new(0, 3, 0)
                     if (root.Position - barCf.Position).Magnitude > 8 then
                         pivotTo(barCf)
-                        task.wait(0.15)
+                        task.wait(0.25)
                     end
                 end
-                local sid = latestTrainId
-                if not sid then
-                    fallbackTrainId += 1
-                    sid = fallbackTrainId
-                end
-                local d = cfg.TrainDelay
-                pcall(function() TrainingEvent:FireServer("Covered", sid) end)
-                task.wait(d)
-                if ctx.isUnloaded() or not state.AutoTrain then continue end
 
-                pcall(function() TrainingEvent:FireServer("Bonus", sid, 1) end)
-                task.wait(d)
-                pcall(function() TrainingEvent:FireServer("Stop", sid) end)
-                task.wait(d)
-                pcall(function() TrainingEvent:FireServer("StopCovered", sid) end)
-                log("TRAIN", "Cycle sid=" .. tostring(sid))
-                task.wait(d)
+                local sid = latestTrainId
+                if sid then
+                    if sid ~= lastTrainSessionId then
+                        lastTrainSessionId = sid
+                        bonusIdx = 0
+                        pcall(function() TrainingEvent:FireServer("Covered", sid) end)
+                        log("TRAIN", "Started session sid=" .. tostring(sid))
+                    end
+                    bonusIdx += 1
+                    pcall(function() TrainingEvent:FireServer("Bonus", sid, bonusIdx) end)
+                    if bonusIdx % 5 == 0 then
+                        log("TRAIN", string.format("Bonus x2 fired sid=%s idx=%d", tostring(sid), bonusIdx))
+                    end
+                end
+                task.wait(math.max(0.15, cfg.TrainDelay))
             else
+                if lastTrainSessionId and TrainingEvent then
+                    local sid = lastTrainSessionId
+                    lastTrainSessionId = nil
+                    bonusIdx = 0
+                    pcall(function() TrainingEvent:FireServer("Stop", sid) end)
+                    pcall(function() TrainingEvent:FireServer("StopCovered", sid) end)
+                    log("TRAIN", "Stopped session sid=" .. tostring(sid))
+                end
                 task.wait(0.2)
             end
         end
@@ -4870,7 +4879,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.2.0"
+    local HUB_VERSION = "v2.3.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
