@@ -4382,6 +4382,38 @@ modules.games[10774224502] = function(ctx)
 
     local customThrowCFrame = nil
     local tpBusy = false
+    local priorityAction = nil
+    local activeThrowCycle = false
+
+    local SUFFIX_MULT = {
+        k = 1e3, m = 1e6, b = 1e9, t = 1e12,
+        qa = 1e15, qi = 1e18, sx = 1e21, sp = 1e24, oc = 1e27, no = 1e30, dc = 1e33,
+    }
+
+    local function parseMoney(val)
+        if type(val) == "number" then return val end
+        if type(val) ~= "string" then return 0 end
+        local cleaned = string.gsub(val, "[%$,%s]", "")
+        local numStr, suffix = string.match(cleaned, "^([%d%.]+)([%a]*)$")
+        local n = tonumber(numStr)
+        if not n then return 0 end
+        if suffix and #suffix > 0 then
+            local mult = SUFFIX_MULT[string.lower(suffix)]
+            if mult then return n * mult end
+        end
+        return n
+    end
+
+    local function getPlayerCash()
+        local attrCash = LocalPlayer:GetAttribute("Cash") or LocalPlayer:GetAttribute("Money")
+        if type(attrCash) == "number" then return attrCash end
+        local ls = LocalPlayer:FindFirstChild("leaderstats")
+        local moneyVal = ls and ls:FindFirstChild("Money")
+        if moneyVal and moneyVal:IsA("ValueBase") then
+            return parseMoney(moneyVal.Value)
+        end
+        return 0
+    end
 
     local function getRoot()
         local char = LocalPlayer.Character
@@ -4417,6 +4449,18 @@ modules.games[10774224502] = function(ctx)
             pivotTo(savedCf)
         end
         tpBusy = false
+        return ok
+    end
+
+    local function runPriorityAction(tag, targetCf, waitSec, fn)
+        if priorityAction or tpBusy then return false end
+        priorityAction = tag
+        local waitEnd = os.clock() + 2.0
+        while activeThrowCycle and os.clock() < waitEnd and not ctx.isUnloaded() do
+            task.wait(0.05)
+        end
+        local ok = withTempTeleport(targetCf, waitSec, fn)
+        priorityAction = nil
         return ok
     end
 
@@ -4640,6 +4684,12 @@ modules.games[10774224502] = function(ctx)
         local lastWarnAt = 0
         while not ctx.isUnloaded() do
             if state.AutoThrow and ThrowEvent then
+                if priorityAction ~= nil or tpBusy then
+                    task.wait(0.2)
+                    continue
+                end
+                activeThrowCycle = true
+
                 local zoneCf = getThrowZoneCFrame()
                 local root = getRoot()
                 if zoneCf and root and (root.Position - zoneCf.Position).Magnitude > 6 then
@@ -4655,9 +4705,13 @@ modules.games[10774224502] = function(ctx)
                     task.wait(0.03)
                 end
 
-                if ctx.isUnloaded() or not state.AutoThrow then continue end
+                if ctx.isUnloaded() or not state.AutoThrow then
+                    activeThrowCycle = false
+                    continue
+                end
 
                 if throwIdUpdatedAt < reqAt or not latestThrowId then
+                    activeThrowCycle = false
                     if os.clock() - lastWarnAt > 5 then
                         lastWarnAt = os.clock()
                         log("THROW", "Waiting for server session ID (stand in Throw Zone or click Set Throw Spot)")
@@ -4670,18 +4724,27 @@ modules.games[10774224502] = function(ctx)
                 local d = cfg.ThrowDelay
                 pcall(function() ThrowEvent:FireServer("EnterCovered", sid) end)
                 task.wait(d)
-                if ctx.isUnloaded() or not state.AutoThrow then continue end
+                if ctx.isUnloaded() or not state.AutoThrow then
+                    activeThrowCycle = false
+                    continue
+                end
 
                 local peakT, peakScore = getPeakThrowTime()
                 local waitForPeak = peakT - Workspace:GetServerTimeNow()
                 if waitForPeak > 0.01 and waitForPeak < 1.1 then
                     task.wait(waitForPeak)
                 end
-                if ctx.isUnloaded() or not state.AutoThrow then continue end
+                if ctx.isUnloaded() or not state.AutoThrow then
+                    activeThrowCycle = false
+                    continue
+                end
 
                 pcall(function() ThrowEvent:FireServer("Throw", sid, peakT) end)
                 task.wait(d)
-                if ctx.isUnloaded() or not state.AutoThrow then continue end
+                if ctx.isUnloaded() or not state.AutoThrow then
+                    activeThrowCycle = false
+                    continue
+                end
 
                 pcall(function() ThrowEvent:FireServer("Released", sid) end)
                 task.wait(d)
@@ -4695,8 +4758,10 @@ modules.games[10774224502] = function(ctx)
                 task.wait(d)
                 pcall(function() ThrowEvent:FireServer("ReturnArrived", sid) end)
                 log("THROW", string.format("Cycle complete sid=%s score=%.2f", tostring(sid), tonumber(peakScore) or 0))
+                activeThrowCycle = false
                 task.wait(d)
             else
+                activeThrowCycle = false
                 task.wait(0.2)
             end
         end
@@ -4707,6 +4772,10 @@ modules.games[10774224502] = function(ctx)
         local bonusIdx = 0
         while not ctx.isUnloaded() do
             if state.AutoTrain and TrainingEvent then
+                if priorityAction ~= nil or tpBusy then
+                    task.wait(0.2)
+                    continue
+                end
                 local plot = getMyPlot()
                 local bar = plot and plot:FindFirstChild("PowerUpgradeBar")
                 local root = getRoot()
@@ -4761,14 +4830,20 @@ modules.games[10774224502] = function(ctx)
         end
 
         while not ctx.isUnloaded() do
+            local cash = getPlayerCash()
+
             if state.AutoTrainUpgrade and TrainingUpgradeEvent then
                 local plot = getMyPlot()
                 local bar = plot and plot:FindFirstChild("PowerUpgradeBar")
                 if bar then
-                    withTempTeleport(bar:GetPivot() * CFrame.new(0, 3, 4), 0.2, function()
-                        TrainingUpgradeEvent:FireServer(bar, 1)
-                        log("UPGRADE", "Fired TrainingUpgradeEvent")
-                    end)
+                    local tier = bar:GetAttribute("TrainingUpgradeTier") or 1
+                    local nextPrice = Config and Config.Training and Config.Training.UpgradePrices and Config.Training.UpgradePrices[tier + 1]
+                    if nextPrice == nil or cash >= nextPrice then
+                        runPriorityAction("UPGRADE", bar:GetPivot() * CFrame.new(0, 3, 4), 0.25, function()
+                            TrainingUpgradeEvent:FireServer(bar, 1)
+                            log("UPGRADE", string.format("Fired TrainingUpgradeEvent tier=%d->%d cash=%.0f", tier, tier + 1, cash))
+                        end)
+                    end
                 end
             end
 
@@ -4781,13 +4856,16 @@ modules.games[10774224502] = function(ctx)
                 local diceShop = plot and plot:FindFirstChild("DiceShop")
                 for _, entry in ipairs(sortedDice) do
                     if entry.id and not LocalPlayer:GetAttribute("OwnsDice_" .. tostring(entry.id)) then
-                        if diceShop then
-                            withTempTeleport(diceShop:GetPivot() * CFrame.new(0, 3, 0), 0.35, function()
-                                DiceShopEvent:FireServer(entry.id)
-                                log("DICE", "Attempted buy " .. tostring(entry.id))
-                            end)
-                        else
-                            pcall(function() DiceShopEvent:FireServer(entry.id) end)
+                        local price = entry.price or 0
+                        if cash >= price then
+                            if diceShop then
+                                runPriorityAction("DICE", diceShop:GetPivot() * CFrame.new(0, 3, 0), 0.35, function()
+                                    DiceShopEvent:FireServer(entry.id)
+                                    log("DICE", string.format("Bought %s (price=%.0f cash=%.0f)", tostring(entry.id), price, cash))
+                                end)
+                            else
+                                pcall(function() DiceShopEvent:FireServer(entry.id) end)
+                            end
                         end
                         break
                     end
@@ -4879,7 +4957,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.3.0"
+    local HUB_VERSION = "v2.4.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
