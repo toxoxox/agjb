@@ -4494,34 +4494,47 @@ modules.games[10774224502] = function(ctx)
 
     local function getPeakThrowTime()
         local now = Workspace:GetServerTimeNow()
-        if not ThrowMath or type(ThrowMath.meterPosition) ~= "function" then
-            return now, 0
-        end
         local period = (Config and Config.Throw and Config.Throw.MeterPeriod) or 0.9615384615384615
-        local bestT = now
-        local bestScore = -math.huge
-        for i = 0, 47 do
-            local candidate = now + (i / 48) * period
-            local elapsed = latestMeterStart and (candidate - latestMeterStart) or candidate
-            local okPos, pos = pcall(ThrowMath.meterPosition, elapsed)
-            if not okPos or pos == nil then
-                okPos, pos = pcall(ThrowMath.meterPosition, candidate)
-            end
-            if okPos and type(pos) == "number" then
-                local score = pos
-                if type(ThrowMath.boost) == "function" then
-                    local okBoost, b = pcall(ThrowMath.boost, pos)
-                    if okBoost and type(b) == "number" then
-                        score = b
+        if ThrowMath and type(ThrowMath.meterPosition) == "function" then
+            local bestT = now
+            local bestScore = -math.huge
+            for i = 0, 47 do
+                local candidate = now + (i / 48) * period
+                local elapsed = latestMeterStart and (candidate - latestMeterStart) or candidate
+                local okPos, pos = pcall(ThrowMath.meterPosition, elapsed, period)
+                if not okPos or type(pos) ~= "number" then
+                    okPos, pos = pcall(ThrowMath.meterPosition, elapsed)
+                end
+                if (not okPos or type(pos) ~= "number") and latestMeterStart then
+                    okPos, pos = pcall(ThrowMath.meterPosition, latestMeterStart, candidate)
+                end
+                if okPos and type(pos) == "number" then
+                    local score = pos
+                    if type(ThrowMath.boost) == "function" then
+                        local okBoost, b = pcall(ThrowMath.boost, pos)
+                        if okBoost and type(b) == "number" then
+                            score = b
+                        end
+                    end
+                    if score > bestScore then
+                        bestScore = score
+                        bestT = candidate
                     end
                 end
-                if score > bestScore then
-                    bestScore = score
-                    bestT = candidate
-                end
+            end
+            if bestScore > -math.huge then
+                return bestT, bestScore
             end
         end
-        return bestT, bestScore
+        if latestMeterStart then
+            local k = math.ceil((now - latestMeterStart) / period)
+            local peakT = latestMeterStart + (k - 0.5) * period
+            if peakT < now then
+                peakT = peakT + period
+            end
+            return peakT, 1.0
+        end
+        return now, 0
     end
 
     local function getMyPlot()
@@ -4537,6 +4550,22 @@ modules.games[10774224502] = function(ctx)
             end
         end
         return nil
+    end
+
+    local function getGroundY()
+        local plot = getMyPlot()
+        local ground = plot and plot:FindFirstChild("PlotGround")
+        if ground and ground:IsA("BasePart") then
+            return ground.Position.Y + (ground.Size.Y * 0.5) + 3.0
+        end
+        local root = getRoot()
+        return root and root.Position.Y or 3.0
+    end
+
+    local function toGroundCFrame(cf, offsetVec)
+        if not cf then return nil end
+        local p = cf.Position + (offsetVec or Vector3.zero)
+        return CFrame.new(p.X, getGroundY(), p.Z)
     end
 
     local function computePlacementPos(plot, slotIndex)
@@ -4690,7 +4719,7 @@ modules.games[10774224502] = function(ctx)
                 end
                 activeThrowCycle = true
 
-                local zoneCf = getThrowZoneCFrame()
+                local zoneCf = customThrowCFrame
                 local root = getRoot()
                 if zoneCf and root and (root.Position - zoneCf.Position).Magnitude > 6 then
                     pivotTo(zoneCf)
@@ -4723,7 +4752,7 @@ modules.games[10774224502] = function(ctx)
                 local sid = latestThrowId
                 local d = cfg.ThrowDelay
                 pcall(function() ThrowEvent:FireServer("EnterCovered", sid) end)
-                task.wait(d)
+                task.wait(math.max(0.25, d))
                 if ctx.isUnloaded() or not state.AutoThrow then
                     activeThrowCycle = false
                     continue
@@ -4781,8 +4810,8 @@ modules.games[10774224502] = function(ctx)
                 local root = getRoot()
                 local trainingActive = LocalPlayer:GetAttribute("TrainingActive") == true
                 if not trainingActive and bar and root then
-                    local barCf = bar:GetPivot() * CFrame.new(0, 3, 0)
-                    if (root.Position - barCf.Position).Magnitude > 8 then
+                    local barCf = toGroundCFrame(bar:GetPivot(), Vector3.new(0, 0, 4))
+                    if barCf and (root.Position - barCf.Position).Magnitude > 8 then
                         pivotTo(barCf)
                         task.wait(0.25)
                     end
@@ -4839,7 +4868,7 @@ modules.games[10774224502] = function(ctx)
                     local tier = bar:GetAttribute("TrainingUpgradeTier") or 1
                     local nextPrice = Config and Config.Training and Config.Training.UpgradePrices and Config.Training.UpgradePrices[tier + 1]
                     if nextPrice == nil or cash >= nextPrice then
-                        runPriorityAction("UPGRADE", bar:GetPivot() * CFrame.new(0, 3, 4), 0.25, function()
+                        runPriorityAction("UPGRADE", toGroundCFrame(bar:GetPivot(), Vector3.new(0, 0, 4)), 0.25, function()
                             TrainingUpgradeEvent:FireServer(bar, 1)
                             log("UPGRADE", string.format("Fired TrainingUpgradeEvent tier=%d->%d cash=%.0f", tier, tier + 1, cash))
                         end)
@@ -4859,7 +4888,7 @@ modules.games[10774224502] = function(ctx)
                         local price = entry.price or 0
                         if cash >= price then
                             if diceShop then
-                                runPriorityAction("DICE", diceShop:GetPivot() * CFrame.new(0, 3, 0), 0.35, function()
+                                runPriorityAction("DICE", toGroundCFrame(diceShop:GetPivot()), 0.35, function()
                                     DiceShopEvent:FireServer(entry.id)
                                     log("DICE", string.format("Bought %s (price=%.0f cash=%.0f)", tostring(entry.id), price, cash))
                                 end)
@@ -4957,7 +4986,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.4.0"
+    local HUB_VERSION = "v2.5.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua"))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
