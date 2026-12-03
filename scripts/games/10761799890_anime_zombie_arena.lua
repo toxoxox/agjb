@@ -28,7 +28,7 @@ return function(ctx)
         RemoteSnipe = false, NoClientLock = false,
         BossPriority = true,
         AutoPlaceUnits = false, UnitStrategy = false,
-        AutoSkip = false, AutoUpgrade = false, AutoReplay = false,
+        AutoSkip = false, AutoUpgrade = false, AutoReplay = false, AutoRevive = false,
         AutoPlay = false, AutoClaimQuests = false,
     }
     local lobbyCfg = {
@@ -402,6 +402,7 @@ return function(ctx)
         end,
     })
     MainTab:CreateToggle({ Name = "Auto Replay / Lobby", CurrentValue = false, Flag = "ArenaAutoReplay", Callback = function(v) state.AutoReplay = v end })
+    MainTab:CreateToggle({ Name = "Auto-Revive Teammates", CurrentValue = false, Flag = "ArenaAutoRevive", Callback = function(v) state.AutoRevive = v end })
     MainTab:CreateDropdown({
         Name = "Upgrade Preset",
         Options = { "DPS / Farm", "Survivability", "Unit Buffs" },
@@ -467,7 +468,8 @@ return function(ctx)
     task.spawn(function()
         while not ctx.isUnloaded() do
             local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
-            if not runtime.inSafeMode and state.KillAura and CombatRemote and folder then
+            local canAttack = not runtime.inSafeMode and runtime.kiteState ~= "Evade"
+            if canAttack and state.KillAura and CombatRemote and folder then
                 pcall(function()
                     local root = S.getCharacterRoot(LocalPlayer)
                     if not root then return end
@@ -493,7 +495,7 @@ return function(ctx)
                     end
                 end)
                 task.wait(config.KillAuraDelay)
-            elseif not runtime.inSafeMode and state.AutoM1 and CombatRemote and folder then
+            elseif canAttack and state.AutoM1 and CombatRemote and folder then
                 pcall(function()
                     local _, _, dir = getArenaTarget(config.AttackRange, state.BossPriority)
                     if not dir then
@@ -512,7 +514,7 @@ return function(ctx)
     task.spawn(function()
         while not ctx.isUnloaded() do
             local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
-            if not runtime.inSafeMode and state.AutoSkills and CombatRemote and folder then
+            if not runtime.inSafeMode and runtime.kiteState ~= "Evade" and state.AutoSkills and CombatRemote and folder then
                 pcall(function()
                     local isSkyMode = avoidOpts.FarmMode == "Hover Fly" or avoidOpts.FarmMode == "Unit-Bait Hover"
                     local range = (state.RemoteSnipe or isSkyMode) and config.FarmRange or config.AttackRange
@@ -724,6 +726,33 @@ return function(ctx)
                 runtime.lastDodge = os.clock()
                 CombatRemote:FireServer("Dash", -dir)
             end
+        end
+    end)
+
+    task.spawn(function()
+        local firePrompt = fireproximityprompt or (syn and syn.fireproximityprompt)
+        while not ctx.isUnloaded() do
+            if state.AutoRevive and firePrompt and not runtime.inSafeMode and not LocalPlayer:GetAttribute("Downed") then
+                pcall(function()
+                    local root = S.getCharacterRoot(LocalPlayer)
+                    if not root then return end
+                    for _, desc in ipairs(workspace:GetDescendants()) do
+                        if desc:IsA("ProximityPrompt") and desc.Enabled then
+                            local action = string.lower(desc.ActionText or "")
+                            local parent = desc.Parent
+                            local charModel = parent and parent:FindFirstAncestorOfClass("Model")
+                            local isRevive = action:find("revive") ~= nil or (charModel and charModel:GetAttribute("Downed") == true)
+                            if isRevive and charModel ~= LocalPlayer.Character then
+                                local pos = parent:IsA("BasePart") and parent.Position or (charModel and charModel:GetPivot().Position)
+                                if pos and (pos - root.Position).Magnitude <= 20 then
+                                    firePrompt(desc)
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+            task.wait(1)
         end
     end)
 

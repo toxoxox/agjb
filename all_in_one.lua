@@ -2009,8 +2009,70 @@ function modules.shared.getSkyPad()
     return pad
 end
 
+function modules.shared.steerAroundWalls(localPlayer, rootPos, desiredDir)
+    local flat = Vector3.new(desiredDir.X, 0, desiredDir.Z)
+    if flat.Magnitude <= 0.001 then return Vector3.new(0, 0, -1) end
+    local dir = flat.Unit
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    if localPlayer and localPlayer.Character then table.insert(ignore, localPlayer.Character) end
+    local ef = workspace:FindFirstChild("Enemies")
+    if ef then table.insert(ignore, ef) end
+    local uf = workspace:FindFirstChild("Units")
+    if uf then table.insert(ignore, uf) end
+    local pad = workspace:FindFirstChild("_ToxSkyPad")
+    if pad then table.insert(ignore, pad) end
+    params.FilterDescendantsInstances = ignore
+
+    local rayLen = 10
+    local centerHit = workspace:Raycast(rootPos, dir * rayLen, params)
+    if not centerHit then
+        return dir
+    end
+
+    local angle = math.rad(40)
+    local c, s = math.cos(angle), math.sin(angle)
+    local leftDir = Vector3.new(dir.X * c - dir.Z * s, 0, dir.X * s + dir.Z * c).Unit
+    local rightDir = Vector3.new(dir.X * c + dir.Z * s, 0, -dir.X * s + dir.Z * c).Unit
+    local leftHit = workspace:Raycast(rootPos, leftDir * rayLen, params)
+    local rightHit = workspace:Raycast(rootPos, rightDir * rayLen, params)
+
+    if not leftHit and rightHit then return leftDir end
+    if not rightHit and leftHit then return rightDir end
+    if not leftHit and not rightHit then return leftDir end
+    if leftHit.Distance >= rightHit.Distance and leftHit.Distance > 3 then return leftDir end
+    if rightHit.Distance > leftHit.Distance and rightHit.Distance > 3 then return rightDir end
+
+    local perp = Vector3.new(-dir.Z, 0, dir.X)
+    return perp
+end
+
+function modules.shared.isEnemyWindingUp(enemy)
+    if not enemy then return false end
+    if enemy:GetAttribute("Attacking") == true or enemy:GetAttribute("Windup") == true or enemy:GetAttribute("Casting") == true then
+        return true
+    end
+    for _, desc in ipairs(enemy:GetDescendants()) do
+        if desc.Name == "WarnGlow" then
+            return true
+        end
+    end
+    return false
+end
+
 function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, runtime)
     local hpPct = (hum.MaxHealth > 0) and ((hum.Health / hum.MaxHealth) * 100) or 100
+    local now = os.clock()
+    if runtime.lastHp and (now - (runtime.lastHpT or 0)) <= 0.6 and (runtime.lastHp - hpPct) >= 8 then
+        runtime.burstEvadeUntil = now + 1.2
+    end
+    if not runtime.lastHpT or (now - runtime.lastHpT) >= 0.35 then
+        runtime.lastHp = hpPct
+        runtime.lastHpT = now
+    end
+
     local isDowned = localPlayer:GetAttribute("Downed") == true
     if opts.SafeMode or isDowned then
         if isDowned or (opts.SafeMode and not runtime.inSafeMode and hpPct <= (opts.SafeHpThreshold or 35)) then
@@ -2042,14 +2104,15 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         root.AssemblyAngularVelocity = Vector3.zero
         root.CFrame = root.CFrame:Lerp(CFrame.lookAt(safeHover, Vector3.new(anchor.X, safeHover.Y, anchor.Z)), math.clamp(dt * 10, 0, 1))
         skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
-        if opts.onDash and (os.clock() - (runtime.lastDodge or 0)) > 0.65 then
-            runtime.lastDodge = os.clock()
+        if opts.onDash and (now - (runtime.lastDodge or 0)) > 0.65 then
+            runtime.lastDodge = now
             pcall(opts.onDash, awayDir)
         end
         return
     end
 
     if mode == "Off" or not folder then
+        runtime.kiteState = "Attack"
         hum.AutoRotate = true
         if hum.PlatformStand then hum.PlatformStand = false end
         return
@@ -2057,14 +2120,15 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
 
     local ent, part, dir, pos, dist = modules.shared.getTarget(localPlayer, folder, opts.FarmRange or 2000, opts.TargetPriority, opts.TargetFilter)
     if not part or not pos then
+        runtime.kiteState = "Attack"
         hum.AutoRotate = true
         if hum.PlatformStand then hum.PlatformStand = false end
         return
     end
 
     local standoff = opts.Standoff or 20
-    local now = os.clock()
     runtime.orbitDir = runtime.orbitDir or 1
+    runtime.kiteState = runtime.kiteState or "Attack"
 
     local function checkStuckEscape()
         if not runtime.lastPos or (now - (runtime.stuckCheckT or 0)) >= 0.3 then
@@ -2095,76 +2159,65 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         end
     end
 
-    if mode == "Safe Kite" then
+    if mode == "Safe Kite" or mode == "Safe Orbit" then
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
         local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
         if (lookAt - root.Position).Magnitude > 0.1 then
             root.CFrame = CFrame.lookAt(root.Position, lookAt)
         end
+
         local telePos, teleDist = modules.shared.getNearestTelegraph(root.Position, 20)
-        if telePos then
-            local away = Vector3.new(root.Position.X - telePos.X, 0, root.Position.Z - telePos.Z)
-            local evadeDir = away.Magnitude > 0.001 and away.Unit or -dir
+        local windingUp = modules.shared.isEnemyWindingUp(ent)
+        local burstActive = now < (runtime.burstEvadeUntil or 0)
+
+        if telePos or (windingUp and dist <= 26) or dist <= 11 or burstActive then
+            runtime.kiteState = "Evade"
+        elseif runtime.kiteState == "Evade" and not telePos and dist >= math.max(standoff - 2, 16) and not burstActive then
+            runtime.kiteState = "Attack"
+        end
+
+        if runtime.kiteState == "Evade" then
+            local rawAway = telePos and Vector3.new(root.Position.X - telePos.X, 0, root.Position.Z - telePos.Z) or -dir
+            local evadeDir = modules.shared.steerAroundWalls(localPlayer, root.Position, rawAway)
             hum:Move(evadeDir, false)
             if (now - (runtime.lastJump or 0)) > 0.8 then
                 runtime.lastJump = now
                 hum.Jump = true
             end
-            if opts.onDash and teleDist <= 15 and (now - (runtime.lastDodge or 0)) > 0.65 then
+            local shouldDash = telePos ~= nil or (windingUp and dist <= 26) or dist <= 14 or burstActive
+            if opts.onDash and shouldDash and (now - (runtime.lastDodge or 0)) > 0.65 then
                 runtime.lastDodge = now
                 pcall(opts.onDash, evadeDir)
             end
-        else
-            if math.abs(dist - standoff) > 3 then
-                local safePos = modules.shared.getSafestStandoffPos(localPlayer, folder, root.Position, pos, standoff)
-                modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, safePos)
+        elseif mode == "Safe Kite" then
+            local moveDir
+            if dist < standoff - 3 then
+                moveDir = modules.shared.steerAroundWalls(localPlayer, root.Position, -dir)
+            elseif dist > standoff + 4 then
+                moveDir = modules.shared.steerAroundWalls(localPlayer, root.Position, dir)
             else
-                local strafeDir = Vector3.new(-dir.Z * runtime.orbitDir, 0, dir.X * runtime.orbitDir)
-                hum:Move(strafeDir, false)
+                local strafe = Vector3.new(-dir.Z * runtime.orbitDir, 0, dir.X * runtime.orbitDir)
+                moveDir = modules.shared.steerAroundWalls(localPlayer, root.Position, strafe)
             end
+            hum:Move(moveDir, false)
             if dist <= 25 and (now - (runtime.lastJump or 0)) > 1.1 then
                 runtime.lastJump = now
                 hum.Jump = true
             end
-            if opts.onDash and dist <= 14 and (now - (runtime.lastDodge or 0)) > 0.65 then
-                runtime.lastDodge = now
-                pcall(opts.onDash, -dir)
-            end
-        end
-        checkStuckEscape()
-    elseif mode == "Safe Orbit" then
-        if hum.PlatformStand then hum.PlatformStand = false end
-        hum.AutoRotate = false
-        local lookAt = Vector3.new(pos.X, root.Position.Y, pos.Z)
-        if (lookAt - root.Position).Magnitude > 0.1 then
-            root.CFrame = CFrame.lookAt(root.Position, lookAt)
-        end
-        local telePos, teleDist = modules.shared.getNearestTelegraph(root.Position, 20)
-        if telePos then
-            local away = Vector3.new(root.Position.X - telePos.X, 0, root.Position.Z - telePos.Z)
-            local evadeDir = away.Magnitude > 0.001 and away.Unit or -dir
-            hum:Move(evadeDir, false)
-            runtime.orbitDir = -runtime.orbitDir
-            if opts.onDash and teleDist <= 15 and (now - (runtime.lastDodge or 0)) > 0.65 then
-                runtime.lastDodge = now
-                pcall(opts.onDash, evadeDir)
-            end
         else
             runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 3.2) * runtime.orbitDir) % (math.pi * 2)
             local targetPos = pos + Vector3.new(math.cos(runtime.orbitAngle) * standoff, 0, math.sin(runtime.orbitAngle) * standoff)
-            modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, targetPos)
+            local moveDir = modules.shared.steerAroundWalls(localPlayer, root.Position, targetPos - root.Position)
+            hum:Move(moveDir, false)
             if dist <= 14 and (now - (runtime.lastJump or 0)) > 1.0 then
                 runtime.lastJump = now
                 hum.Jump = true
             end
-            if opts.onDash and dist <= 12 and (now - (runtime.lastDodge or 0)) > 0.65 then
-                runtime.lastDodge = now
-                pcall(opts.onDash, -dir)
-            end
         end
         checkStuckEscape()
     elseif mode == "Hover Fly" then
+        runtime.kiteState = "Attack"
         hum.PlatformStand = true
         hum.AutoRotate = false
         runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 2.0)) % (math.pi * 2)
@@ -2175,28 +2228,35 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         root.CFrame = root.CFrame:Lerp(CFrame.lookAt(hoverPos, Vector3.new(pos.X, hoverPos.Y, pos.Z)), math.clamp(dt * 12, 0, 1))
         skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
     elseif mode == "Unit-Bait Hover" then
+        runtime.kiteState = "Attack"
         hum.PlatformStand = true
         hum.AutoRotate = false
         local unitsFolder = workspace:FindFirstChild("Units")
-        local unitSum, unitCount = Vector3.zero, 0
+        local bestUnitPos, bestUnitHp = nil, -1
         if unitsFolder then
             for _, unit in ipairs(unitsFolder:GetChildren()) do
                 if unit:GetAttribute("Owner") == localPlayer.UserId then
                     local up = modules.shared.getEntityPart(unit)
                     if up then
-                        unitSum = unitSum + up.Position
-                        unitCount = unitCount + 1
+                        local uhp = unit:GetAttribute("Health") or unit:GetAttribute("HP")
+                        local umax = unit:GetAttribute("MaxHealth") or unit:GetAttribute("MaxHP")
+                        local pct = (type(uhp) == "number" and type(umax) == "number" and umax > 0) and ((uhp / umax) * 100) or 100
+                        if pct > bestUnitHp then
+                            bestUnitHp = pct
+                            bestUnitPos = up.Position
+                        end
                     end
                 end
             end
         end
-        local anchor = unitCount > 0 and (unitSum / unitCount) or pos
+        local anchor = bestUnitPos or pos
         local hoverPos = anchor + Vector3.new(0, opts.HoverHeight or 16, 0)
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
         root.CFrame = root.CFrame:Lerp(CFrame.lookAt(hoverPos, Vector3.new(pos.X, hoverPos.Y, pos.Z)), math.clamp(dt * 12, 0, 1))
         skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
     elseif mode == "Teleport Behind" then
+        runtime.kiteState = "Attack"
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
         if runtime.tpTarget ~= ent or not runtime.tpOffsetDir then
@@ -3186,7 +3246,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.17.0"
+    local HUB_VERSION = "v2.18.0"
     local REPO_RAW_BASE = "https://raw.githubusercontent.com/toxoxox/agjb/main/"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
