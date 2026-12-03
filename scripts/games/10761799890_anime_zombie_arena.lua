@@ -26,7 +26,9 @@ return function(ctx)
         KillAura = false, AutoM1 = false,
         AutoSkills = false,
         RemoteSnipe = false, NoClientLock = false,
-        AutoSkip = false, AutoUpgrade = false,
+        BossPriority = true, SafeSkyFarm = false,
+        AutoPlaceUnits = false, UnitStrategy = false,
+        AutoSkip = false, AutoUpgrade = false, AutoReplay = false,
         AutoPlay = false, AutoClaimQuests = false,
     }
     local lobbyCfg = {
@@ -36,16 +38,35 @@ return function(ctx)
         UnitId = "u10",
         Code = "",
     }
+    local UPGRADE_PRESETS = {
+        ["DPS / Farm"] = {
+            "Executioner", "Limitless", "Vampiric", "SpiritOrbs", "Frostbite",
+            "Sharpness", "Potency", "QuickHands", "Focus", "PerfectFlash",
+            "Overdrive", "Adrenaline", "Ignite", "Bounty", "Swiftness",
+            "LightStep", "DashStrike", "Infliction", "Drifter",
+            "IronSkin", "BattleScars", "Vitality", "Recovery", "UnitPower", "UnitToughness", "Healer",
+        },
+        ["Survivability"] = {
+            "Vampiric", "IronSkin", "BattleScars", "Vitality", "Recovery", "Healer",
+            "PerfectFlash", "LightStep", "Swiftness", "Drifter",
+            "Executioner", "Limitless", "SpiritOrbs", "Frostbite",
+            "Sharpness", "Potency", "QuickHands", "Focus", "Overdrive", "Adrenaline",
+            "Ignite", "Bounty", "DashStrike", "Infliction", "UnitPower", "UnitToughness",
+        },
+        ["Unit Buffs"] = {
+            "UnitPower", "UnitToughness", "Healer", "Bounty",
+            "Vampiric", "Executioner", "Limitless", "SpiritOrbs", "Frostbite",
+            "IronSkin", "BattleScars", "Vitality", "Recovery",
+            "Sharpness", "Potency", "QuickHands", "Focus", "Overdrive", "Adrenaline",
+            "Ignite", "Swiftness", "LightStep", "DashStrike", "Infliction", "PerfectFlash", "Drifter",
+        },
+    }
     local config = {
         AttackRange = 60, FarmRange = 2000, M1Delay = 0.08,
         KillAuraDelay = 0.06, AbilityDelay = 0.45, UpgradeDelay = 1.2,
-        UpgradePriority = {
-            "Executioner", "Limitless", "Vampiric", "SpiritOrbs", "Frostbite",
-            "Sharpness", "Potency", "QuickHands", "Focus", "PerfectFlash",
-            "IronSkin", "BattleScars", "Overdrive", "Adrenaline", "Ignite",
-            "Vitality", "Recovery", "Bounty", "Swiftness", "LightStep",
-            "DashStrike", "Infliction", "Drifter", "UnitPower", "UnitToughness", "Healer",
-        },
+        SkyHeight = 26, UnitRetreatHp = 40, UnitReturnHp = 85,
+        UpgradePreset = "DPS / Farm",
+        UpgradePriority = UPGRADE_PRESETS["DPS / Farm"],
     }
     local avoidOpts = {
         TargetPriority = "Nearest", TargetFilter = "",
@@ -247,11 +268,67 @@ return function(ctx)
     end)
 
     if isMatch then
+    local function isArenaEnemyAlive(enemy)
+        if not enemy or not enemy.Parent then return false end
+        if enemy:GetAttribute("Dead") == true or enemy:GetAttribute("Submerged") == true then
+            return false
+        end
+        local hp = enemy:GetAttribute("Health") or enemy:GetAttribute("HP")
+        if type(hp) == "number" and hp <= 0 then
+            return false
+        end
+        return S.isEntityAlive(enemy)
+    end
+
+    local function getArenaTarget(maxRange, preferBoss)
+        local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
+        local root = S.getCharacterRoot(LocalPlayer)
+        if not folder or not root then return nil end
+
+        local bestEnemy, bestPart, bestDist = nil, nil, math.huge
+        local bestIsBoss = false
+        for _, enemy in ipairs(folder:GetChildren()) do
+            if isArenaEnemyAlive(enemy) then
+                local part = S.getEntityPart(enemy)
+                if part then
+                    local dist = (part.Position - root.Position).Magnitude
+                    if dist <= maxRange then
+                        local isBoss = preferBoss and (enemy:GetAttribute("Boss") == true) or false
+                        if (isBoss and not bestIsBoss) or (isBoss == bestIsBoss and dist < bestDist) then
+                            bestEnemy, bestPart, bestDist, bestIsBoss = enemy, part, dist, isBoss
+                        end
+                    end
+                end
+            end
+        end
+        if not bestPart then return nil end
+        local delta = bestPart.Position - root.Position
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
+        return bestEnemy, bestPart, dir, bestPart.Position, bestDist
+    end
+
+    local function getUnitHpPct(unit)
+        local hp = unit:GetAttribute("Health") or unit:GetAttribute("HP")
+        local maxHp = unit:GetAttribute("MaxHealth") or unit:GetAttribute("MaxHP")
+        if type(hp) == "number" and type(maxHp) == "number" and maxHp > 0 then
+            return (hp / maxHp) * 100
+        end
+        local hum = unit:FindFirstChildOfClass("Humanoid")
+        if hum and hum.MaxHealth > 0 then
+            return (hum.Health / hum.MaxHealth) * 100
+        end
+        return 100
+    end
+
     MainTab:CreateSection("Combat")
     MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Flag = "ArenaKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto M1 (Target Priority)", CurrentValue = false, Flag = "ArenaAutoM1", Callback = function(v) state.AutoM1 = v end })
+    MainTab:CreateToggle({ Name = "Boss Priority", CurrentValue = true, Flag = "ArenaBossPriority", Callback = function(v) state.BossPriority = v end })
     MainTab:CreateToggle({ Name = "Smart Auto Skills (Auto-Detect All 4)", CurrentValue = false, Flag = "ArenaAutoSkills", Callback = function(v) state.AutoSkills = v end })
     MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Flag = "ArenaSnipe", Callback = function(v) state.RemoteSnipe = v end })
+    MainTab:CreateToggle({ Name = "Safe Sky-Farm (Anti-Death)", CurrentValue = false, Flag = "ArenaSafeSkyFarm", Callback = function(v) state.SafeSkyFarm = v end })
+    MainTab:CreateSlider({ Name = "Sky-Farm Height", Range = { 18, 45 }, Increment = 1, CurrentValue = config.SkyHeight, Flag = "ArenaSkyHeight", Callback = function(v) config.SkyHeight = v end })
     MainTab:CreateToggle({
         Name = "No Busy / CastSlow Patch",
         CurrentValue = false,
@@ -279,6 +356,12 @@ return function(ctx)
 
     S.attachTargetingAndAvoidanceUI(MainTab, avoidOpts, LocalPlayer)
 
+    MainTab:CreateSection("Unit Strategy")
+    MainTab:CreateToggle({ Name = "Auto-Place Units", CurrentValue = false, Flag = "ArenaAutoPlace", Callback = function(v) state.AutoPlaceUnits = v end })
+    MainTab:CreateToggle({ Name = "Smart Unit Retreat & Heal", CurrentValue = false, Flag = "ArenaUnitStrategy", Callback = function(v) state.UnitStrategy = v end })
+    MainTab:CreateSlider({ Name = "Unit Retreat HP (%)", Range = { 15, 70 }, Increment = 5, CurrentValue = config.UnitRetreatHp, Flag = "ArenaUnitRetreatHp", Callback = function(v) config.UnitRetreatHp = v end })
+    MainTab:CreateSlider({ Name = "Unit Return HP (%)", Range = { 60, 95 }, Increment = 5, CurrentValue = config.UnitReturnHp, Flag = "ArenaUnitReturnHp", Callback = function(v) config.UnitReturnHp = v end })
+
     MainTab:CreateSection("Upgrades & Round")
     MainTab:CreateToggle({
         Name = "Auto Skip Rounds",
@@ -287,6 +370,21 @@ return function(ctx)
         Callback = function(v)
             state.AutoSkip = v
             if v and RoundRemote then RoundRemote:FireServer("AutoSkip", true) end
+        end,
+    })
+    MainTab:CreateToggle({ Name = "Auto Replay / Lobby", CurrentValue = false, Flag = "ArenaAutoReplay", Callback = function(v) state.AutoReplay = v end })
+    MainTab:CreateDropdown({
+        Name = "Upgrade Preset",
+        Options = { "DPS / Farm", "Survivability", "Unit Buffs" },
+        CurrentOption = { "DPS / Farm" },
+        MultipleOptions = false,
+        Flag = "ArenaUpgradePreset",
+        Callback = function(opt)
+            local val = type(opt) == "table" and opt[1] or opt
+            if type(val) == "string" and UPGRADE_PRESETS[val] then
+                config.UpgradePreset = val
+                config.UpgradePriority = UPGRADE_PRESETS[val]
+            end
         end,
     })
     MainTab:CreateToggle({ Name = "Auto Buy & Pick Upgrade", CurrentValue = false, Flag = "ArenaAutoUpgrade", Callback = function(v) state.AutoUpgrade = v end })
@@ -316,7 +414,7 @@ return function(ctx)
                     local root = S.getCharacterRoot(LocalPlayer)
                     if not root then return end
                     for _, enemy in ipairs(folder:GetChildren()) do
-                        if S.isEntityAlive(enemy) then
+                        if isArenaEnemyAlive(enemy) then
                             local part = S.getEntityPart(enemy)
                             if part and (part.Position - root.Position).Magnitude <= config.AttackRange then
                                 local delta = part.Position - root.Position
@@ -330,7 +428,11 @@ return function(ctx)
                 task.wait(config.KillAuraDelay)
             elseif state.AutoM1 and CombatRemote and folder then
                 pcall(function()
-                    local _, _, dir = S.getTarget(LocalPlayer, folder, config.AttackRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
+                    local _, _, dir = getArenaTarget(config.AttackRange, state.BossPriority)
+                    if not dir then
+                        local _, _, fallbackDir = S.getTarget(LocalPlayer, folder, config.AttackRange, avoidOpts.TargetPriority, avoidOpts.TargetFilter)
+                        dir = fallbackDir
+                    end
                     if dir then CombatRemote:FireServer("M1", dir) end
                 end)
                 task.wait(config.M1Delay)
@@ -346,11 +448,21 @@ return function(ctx)
             if state.AutoSkills and CombatRemote and folder then
                 pcall(function()
                     local range = state.RemoteSnipe and config.FarmRange or config.AttackRange
-                    local _, _, dir, pos = S.getBestClusterTarget(LocalPlayer, folder, range)
+                    local _, _, dir, pos = getArenaTarget(range, state.BossPriority)
+                    if not dir or not pos then
+                        local _, _, cDir, cPos = S.getBestClusterTarget(LocalPlayer, folder, range)
+                        dir, pos = cDir, cPos
+                    end
                     if dir and pos then
                         local slots = S.detectAvailableSkills(LocalPlayer, 4)
                         for _, slot in ipairs(slots) do
                             CombatRemote:FireServer("Ability", slot, dir, pos)
+                            CombatRemote:FireServer("Steer", slot, dir)
+                            task.delay(0.25, function()
+                                if not ctx.isUnloaded() then
+                                    pcall(function() CombatRemote:FireServer("Recast", slot) end)
+                                end
+                            end)
                             if slot == 2 then
                                 task.delay(0.15, function()
                                     if not ctx.isUnloaded() then CombatRemote:FireServer("Release", 2) end
@@ -364,14 +476,17 @@ return function(ctx)
         end
     end)
 
-    local pickedUpgradeCounts, upgradeCaps = {}, {}
+    local pickedUpgradeCounts, upgradeCaps, upgradePrice = {}, {}, 0
     task.spawn(function()
         local mod = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UpgradeConfig")
         if mod then
             local ok, data = pcall(require, mod)
-            if ok and type(data) == "table" and type(data.Upgrades) == "table" then
-                for id, info in pairs(data.Upgrades) do
-                    if type(info) == "table" and type(info.Cap) == "number" then upgradeCaps[id] = info.Cap end
+            if ok and type(data) == "table" then
+                if type(data.Price) == "number" then upgradePrice = data.Price end
+                if type(data.Upgrades) == "table" then
+                    for id, info in pairs(data.Upgrades) do
+                        if type(info) == "table" and type(info.Cap) == "number" then upgradeCaps[id] = info.Cap end
+                    end
                 end
             end
         end
@@ -382,33 +497,140 @@ return function(ctx)
             if state.AutoSkip and RoundRemote then
                 pcall(function() RoundRemote:FireServer("Skip") end)
             end
+            if state.AutoReplay and RoundRemote then
+                local roundOver = LocalPlayer:GetAttribute("RoundOver") or workspace:GetAttribute("RoundOver")
+                if roundOver then
+                    pcall(function() RoundRemote:FireServer("Replay") end)
+                end
+            end
             if state.AutoUpgrade and UpgradeRemote then
+                local cash = LocalPlayer:GetAttribute("Cash")
+                if type(cash) ~= "number" or cash >= upgradePrice then
+                    pcall(function()
+                        local res = UpgradeRemote:InvokeServer("Buy")
+                        local chosen = nil
+                        if type(res) == "table" then
+                            local available = {}
+                            for _, v in pairs(res) do
+                                local id = type(v) == "table" and (v.Id or v.Name or v.id) or tostring(v)
+                                if id then available[id] = true end
+                            end
+                            for _, pref in ipairs(config.UpgradePriority) do
+                                local cap = upgradeCaps[pref] or math.huge
+                                if available[pref] and (pickedUpgradeCounts[pref] or 0) < cap then chosen = pref break end
+                            end
+                        end
+                        if not chosen then
+                            for _, pref in ipairs(config.UpgradePriority) do
+                                local cap = upgradeCaps[pref] or math.huge
+                                if (pickedUpgradeCounts[pref] or 0) < cap then chosen = pref break end
+                            end
+                        end
+                        if chosen and UpgradeRemote:InvokeServer("Pick", chosen) ~= false then
+                            pickedUpgradeCounts[chosen] = (pickedUpgradeCounts[chosen] or 0) + 1
+                        end
+                    end)
+                end
+            end
+            task.wait(config.UpgradeDelay)
+        end
+    end)
+
+    -- Unit Strategy: Auto-Place + Smart Retreat/Heal + Reposition
+    local retreatingUnits = {}
+    task.spawn(function()
+        while not ctx.isUnloaded() do
+            if (state.AutoPlaceUnits or state.UnitStrategy) and UnitRemote then
                 pcall(function()
-                    local res = UpgradeRemote:InvokeServer("Buy")
-                    local chosen = nil
-                    if type(res) == "table" then
-                        local available = {}
-                        for _, v in pairs(res) do
-                            local id = type(v) == "table" and (v.Id or v.Name or v.id) or tostring(v)
-                            if id then available[id] = true end
-                        end
-                        for _, pref in ipairs(config.UpgradePriority) do
-                            local cap = upgradeCaps[pref] or math.huge
-                            if available[pref] and (pickedUpgradeCounts[pref] or 0) < cap then chosen = pref break end
+                    local unitsFolder = workspace:FindFirstChild("Units")
+                    if not unitsFolder then return end
+
+                    local _, targetPart, _, targetPos = getArenaTarget(config.FarmRange, state.BossPriority)
+                    if not targetPos then
+                        local root = S.getCharacterRoot(LocalPlayer)
+                        targetPos = root and root.Position
+                    end
+
+                    local uInfoMod = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UnitInfo")
+                    local uCfgMod = ReplicatedStorage:FindFirstChild("GameInfo") and ReplicatedStorage.GameInfo:FindFirstChild("UnitConfig")
+                    local cDataMod = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("ClientData")
+                    local okUI, uInfo = uInfoMod and pcall(require, uInfoMod) or false, nil
+                    local okUC, uCfg = uCfgMod and pcall(require, uCfgMod) or false, nil
+                    local okCD, cData = cDataMod and pcall(require, cDataMod) or false, nil
+
+                    if state.AutoPlaceUnits and targetPos and okUI and okUC and okCD and type(uInfo) == "table" and type(uCfg) == "table" and type(cData) == "table" then
+                        local equipped = uInfo.equippedIds(cData.Get("Units"), cData.Get("EquippedUnits"))
+                        if type(equipped) == "table" then
+                            local counts = {}
+                            for _, child in ipairs(unitsFolder:GetChildren()) do
+                                if child:GetAttribute("Owner") == LocalPlayer.UserId then
+                                    local uid = child:GetAttribute("Unit")
+                                    if uid then counts[uid] = (counts[uid] or 0) + 1 end
+                                end
+                            end
+                            local cash = LocalPlayer:GetAttribute("Cash") or 0
+                            for slot, uid in pairs(equipped) do
+                                local cfg = uCfg.Units and uCfg.Units[uid]
+                                if cfg and (counts[uid] or 0) < (cfg.Limit or 1) and cash >= (cfg.Cost or 0) then
+                                    local offset = Vector3.new(math.random(-12, 12), 0, math.random(-12, 12))
+                                    local placePos = Vector3.new(targetPos.X, targetPos.Y, targetPos.Z) + offset
+                                    if UnitRemote:InvokeServer("Place", slot, placePos) then
+                                        counts[uid] = (counts[uid] or 0) + 1
+                                        cash = cash - (cfg.Cost or 0)
+                                    end
+                                end
+                            end
                         end
                     end
-                    if not chosen then
-                        for _, pref in ipairs(config.UpgradePriority) do
-                            local cap = upgradeCaps[pref] or math.huge
-                            if (pickedUpgradeCounts[pref] or 0) < cap then chosen = pref break end
+
+                    if state.UnitStrategy and targetPos then
+                        local enemiesFolder = workspace:FindFirstChild("Enemies") or EnemiesFolder
+                        for _, unit in ipairs(unitsFolder:GetChildren()) do
+                            if unit:GetAttribute("Owner") == LocalPlayer.UserId then
+                                local uPart = S.getEntityPart(unit)
+                                if uPart then
+                                    local hpPct = getUnitHpPct(unit)
+                                    local nearestEnemyPart, nearestDist = nil, math.huge
+                                    if enemiesFolder then
+                                        for _, enemy in ipairs(enemiesFolder:GetChildren()) do
+                                            if isArenaEnemyAlive(enemy) then
+                                                local ep = S.getEntityPart(enemy)
+                                                if ep then
+                                                    local d = (ep.Position - uPart.Position).Magnitude
+                                                    if d < nearestDist then
+                                                        nearestDist = d
+                                                        nearestEnemyPart = ep
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+
+                                    if hpPct <= config.UnitRetreatHp then
+                                        retreatingUnits[unit] = true
+                                        local away = nearestEnemyPart and (uPart.Position - nearestEnemyPart.Position) or Vector3.new(1, 0, 0)
+                                        local flat = Vector3.new(away.X, 0, away.Z)
+                                        local awayDir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(1, 0, 0)
+                                        UnitRemote:InvokeServer("Move", unit, uPart.Position + awayDir * 35)
+                                    elseif retreatingUnits[unit] and hpPct >= config.UnitReturnHp then
+                                        retreatingUnits[unit] = nil
+                                        local combatPos = targetPos + Vector3.new(math.random(-10, 10), 0, math.random(-10, 10))
+                                        UnitRemote:InvokeServer("Move", unit, combatPos)
+                                    elseif not retreatingUnits[unit] and targetPart then
+                                        local uid = unit:GetAttribute("Unit")
+                                        local unitRange = (okUC and uCfg and uCfg.Units and uid and uCfg.Units[uid] and uCfg.Units[uid].Range) or 20
+                                        if (targetPos - uPart.Position).Magnitude > (unitRange + 12) then
+                                            local combatPos = targetPos + Vector3.new(math.random(-10, 10), 0, math.random(-10, 10))
+                                            UnitRemote:InvokeServer("Move", unit, combatPos)
+                                        end
+                                    end
+                                end
+                            end
                         end
-                    end
-                    if chosen and UpgradeRemote:InvokeServer("Pick", chosen) ~= false then
-                        pickedUpgradeCounts[chosen] = (pickedUpgradeCounts[chosen] or 0) + 1
                     end
                 end)
             end
-            task.wait(config.UpgradeDelay)
+            task.wait(1.2)
         end
     end)
 
@@ -417,7 +639,19 @@ return function(ctx)
         local root, hum = S.getCharacterRoot(LocalPlayer)
         if not root or not hum then return end
         local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
-        S.stepAvoidance(LocalPlayer, folder, root, hum, dt, avoidOpts, runtime)
+
+        if state.SafeSkyFarm and folder then
+            local _, targetPart = getArenaTarget(config.FarmRange, state.BossPriority)
+            if targetPart then
+                local hpPct = hum.MaxHealth > 0 and (hum.Health / hum.MaxHealth) * 100 or 100
+                local extraH = (hpPct <= avoidOpts.SafeHpThreshold or LocalPlayer:GetAttribute("Downed")) and 25 or 0
+                local skyPos = targetPart.Position + Vector3.new(0, config.SkyHeight + extraH, 0)
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.lookAt(skyPos, Vector3.new(targetPart.Position.X, skyPos.Y, targetPart.Position.Z))
+            end
+        else
+            S.stepAvoidance(LocalPlayer, folder, root, hum, dt, avoidOpts, runtime)
+        end
 
         if avoidOpts.AutoDodge and CombatRemote and folder then
             local _, _, dir, _, dist = S.getNearestEntity(LocalPlayer, folder, 12)
