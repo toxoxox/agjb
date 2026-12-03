@@ -1962,33 +1962,93 @@ function modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, desire
 end
 
 -- Unified Avoidance & Farm + Low-HP Safe Mode (with hysteresis)
+function modules.shared.getNearestTelegraph(rootPos, radius)
+    local bestPos, bestDist = nil, radius or 20
+    local ef = workspace:FindFirstChild("Enemies")
+    local roots = { ef, workspace }
+    for _, container in ipairs(roots) do
+        if container then
+            for _, obj in ipairs(container:GetChildren()) do
+                local lower = string.lower(obj.Name or "")
+                local isNamed = lower:find("telegraph") ~= nil
+                    or lower:find("warning") ~= nil
+                    or lower:find("warnglow") ~= nil
+                    or lower:find("indicator") ~= nil
+                    or lower:find("aoe") ~= nil
+                local isRedZone = obj:IsA("BasePart")
+                    and obj.Color.R > 0.75 and obj.Color.G < 0.35 and obj.Color.B < 0.35
+                    and obj.Size.X >= 4 and obj.Transparency < 0.95
+                if isNamed or isRedZone then
+                    local pos = obj:IsA("BasePart") and obj.Position or (obj:IsA("Model") and obj:GetPivot().Position)
+                    if pos then
+                        local d = (Vector3.new(pos.X, rootPos.Y, pos.Z) - rootPos).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestPos = pos
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestPos, bestDist
+end
+
+function modules.shared.getSkyPad()
+    local pad = workspace:FindFirstChild("_ToxSkyPad")
+    if not pad then
+        pad = Instance.new("Part")
+        pad.Name = "_ToxSkyPad"
+        pad.Anchored = true
+        pad.CanCollide = true
+        pad.Transparency = 1
+        pad.Size = Vector3.new(10, 1, 10)
+        pad.CFrame = CFrame.new(0, -500, 0)
+        pad.Parent = workspace
+    end
+    return pad
+end
+
 function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, runtime)
     local hpPct = (hum.MaxHealth > 0) and ((hum.Health / hum.MaxHealth) * 100) or 100
-    if opts.SafeMode then
-        if not runtime.inSafeMode and hpPct <= (opts.SafeHpThreshold or 35) then
+    local isDowned = localPlayer:GetAttribute("Downed") == true
+    if opts.SafeMode or isDowned then
+        if isDowned or (opts.SafeMode and not runtime.inSafeMode and hpPct <= (opts.SafeHpThreshold or 35)) then
             runtime.inSafeMode = true
-        elseif runtime.inSafeMode and hpPct >= (opts.SafeRecoverHp or 75) then
+        elseif runtime.inSafeMode and not isDowned and hpPct >= (opts.SafeRecoverHp or 75) then
             runtime.inSafeMode = false
         end
     else
         runtime.inSafeMode = false
     end
 
-    if runtime.inSafeMode and folder then
-        -- Retreat high above nearest threat to safely regenerate HP
-        local _, part, _, pos = modules.shared.getNearestEntity(localPlayer, folder, 2000)
-        if part and pos then
-            hum.PlatformStand = true
-            hum.AutoRotate = false
-            local safeHover = pos + Vector3.new(0, 34, 0)
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.AssemblyAngularVelocity = Vector3.zero
-            root.CFrame = CFrame.lookAt(safeHover, pos)
-            return
-        end
+    local skyPad = modules.shared.getSkyPad()
+    local mode = opts.FarmMode or "Off"
+    local usingSky = runtime.inSafeMode or mode == "Hover Fly" or mode == "Unit-Bait Hover"
+    if not usingSky then
+        skyPad.CFrame = CFrame.new(0, -500, 0)
     end
 
-    local mode = opts.FarmMode or "Off"
+    if runtime.inSafeMode and folder then
+        -- Retreat horizontally (60 studs away) AND vertically so ranged/vertical hitboxes cannot clip
+        local _, part, dir, pos = modules.shared.getNearestEntity(localPlayer, folder, 2000)
+        local awayDir = dir and -dir or Vector3.new(0, 0, 1)
+        local anchor = pos or root.Position
+        local safeHeight = math.max((opts.HoverHeight or 16) + 20, 38)
+        local safeHover = anchor + awayDir * 60 + Vector3.new(0, safeHeight, 0)
+        hum.PlatformStand = true
+        hum.AutoRotate = false
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = root.CFrame:Lerp(CFrame.lookAt(safeHover, Vector3.new(anchor.X, safeHover.Y, anchor.Z)), math.clamp(dt * 10, 0, 1))
+        skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
+        if opts.onDash and (os.clock() - (runtime.lastDodge or 0)) > 0.65 then
+            runtime.lastDodge = os.clock()
+            pcall(opts.onDash, awayDir)
+        end
+        return
+    end
+
     if mode == "Off" or not folder then
         hum.AutoRotate = true
         if hum.PlatformStand then hum.PlatformStand = false end
@@ -2003,6 +2063,38 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
     end
 
     local standoff = opts.Standoff or 20
+    local now = os.clock()
+    runtime.orbitDir = runtime.orbitDir or 1
+
+    local function checkStuckEscape()
+        if not runtime.lastPos or (now - (runtime.stuckCheckT or 0)) >= 0.3 then
+            local moved = runtime.lastPos and (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(runtime.lastPos.X, 0, runtime.lastPos.Z)).Magnitude or 99
+            runtime.lastPos = root.Position
+            runtime.stuckCheckT = now
+            if moved < 1.5 then
+                runtime.stuckTime = (runtime.stuckTime or 0) + 0.3
+            else
+                runtime.stuckTime = 0
+            end
+        end
+
+        if (runtime.stuckTime or 0) >= 0.35 then
+            hum.Jump = true
+            runtime.orbitDir = -(runtime.orbitDir or 1)
+            local perp = Vector3.new(-dir.Z * runtime.orbitDir, 0, dir.X * runtime.orbitDir)
+            local escapeDir = (perp - dir).Magnitude > 0.001 and (perp - dir).Unit or -dir
+            if opts.onDash and (now - (runtime.lastDodge or 0)) > 0.65 then
+                runtime.lastDodge = now
+                pcall(opts.onDash, escapeDir)
+            end
+            if (runtime.stuckTime or 0) >= 0.75 and dist <= 16 then
+                runtime.stuckTime = 0
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = root.CFrame + escapeDir * 12 + Vector3.new(0, 6, 0)
+            end
+        end
+    end
+
     if mode == "Safe Kite" then
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
@@ -2010,10 +2102,37 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         if (lookAt - root.Position).Magnitude > 0.1 then
             root.CFrame = CFrame.lookAt(root.Position, lookAt)
         end
-        if math.abs(dist - standoff) > 3 then
-            local safePos = modules.shared.getSafestStandoffPos(localPlayer, folder, root.Position, pos, standoff)
-            modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, safePos)
+        local telePos, teleDist = modules.shared.getNearestTelegraph(root.Position, 20)
+        if telePos then
+            local away = Vector3.new(root.Position.X - telePos.X, 0, root.Position.Z - telePos.Z)
+            local evadeDir = away.Magnitude > 0.001 and away.Unit or -dir
+            hum:Move(evadeDir, false)
+            if (now - (runtime.lastJump or 0)) > 0.8 then
+                runtime.lastJump = now
+                hum.Jump = true
+            end
+            if opts.onDash and teleDist <= 15 and (now - (runtime.lastDodge or 0)) > 0.65 then
+                runtime.lastDodge = now
+                pcall(opts.onDash, evadeDir)
+            end
+        else
+            if math.abs(dist - standoff) > 3 then
+                local safePos = modules.shared.getSafestStandoffPos(localPlayer, folder, root.Position, pos, standoff)
+                modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, safePos)
+            else
+                local strafeDir = Vector3.new(-dir.Z * runtime.orbitDir, 0, dir.X * runtime.orbitDir)
+                hum:Move(strafeDir, false)
+            end
+            if dist <= 25 and (now - (runtime.lastJump or 0)) > 1.1 then
+                runtime.lastJump = now
+                hum.Jump = true
+            end
+            if opts.onDash and dist <= 14 and (now - (runtime.lastDodge or 0)) > 0.65 then
+                runtime.lastDodge = now
+                pcall(opts.onDash, -dir)
+            end
         end
+        checkStuckEscape()
     elseif mode == "Safe Orbit" then
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
@@ -2021,18 +2140,62 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         if (lookAt - root.Position).Magnitude > 0.1 then
             root.CFrame = CFrame.lookAt(root.Position, lookAt)
         end
-        runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 3.2)) % (math.pi * 2)
-        local targetPos = pos + Vector3.new(math.cos(runtime.orbitAngle) * standoff, 0, math.sin(runtime.orbitAngle) * standoff)
-        modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, targetPos)
+        local telePos, teleDist = modules.shared.getNearestTelegraph(root.Position, 20)
+        if telePos then
+            local away = Vector3.new(root.Position.X - telePos.X, 0, root.Position.Z - telePos.Z)
+            local evadeDir = away.Magnitude > 0.001 and away.Unit or -dir
+            hum:Move(evadeDir, false)
+            runtime.orbitDir = -runtime.orbitDir
+            if opts.onDash and teleDist <= 15 and (now - (runtime.lastDodge or 0)) > 0.65 then
+                runtime.lastDodge = now
+                pcall(opts.onDash, evadeDir)
+            end
+        else
+            runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 3.2) * runtime.orbitDir) % (math.pi * 2)
+            local targetPos = pos + Vector3.new(math.cos(runtime.orbitAngle) * standoff, 0, math.sin(runtime.orbitAngle) * standoff)
+            modules.shared.moveWithAvoidance(localPlayer, folder, root, hum, targetPos)
+            if dist <= 14 and (now - (runtime.lastJump or 0)) > 1.0 then
+                runtime.lastJump = now
+                hum.Jump = true
+            end
+            if opts.onDash and dist <= 12 and (now - (runtime.lastDodge or 0)) > 0.65 then
+                runtime.lastDodge = now
+                pcall(opts.onDash, -dir)
+            end
+        end
+        checkStuckEscape()
     elseif mode == "Hover Fly" then
         hum.PlatformStand = true
         hum.AutoRotate = false
         runtime.orbitAngle = ((runtime.orbitAngle or 0) + dt * (opts.OrbitSpeed or 2.0)) % (math.pi * 2)
-        local r = math.min(standoff, 10)
+        local r = math.min(standoff, 14)
         local hoverPos = pos + Vector3.new(math.cos(runtime.orbitAngle) * r, opts.HoverHeight or 16, math.sin(runtime.orbitAngle) * r)
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
-        root.CFrame = CFrame.lookAt(hoverPos, pos)
+        root.CFrame = root.CFrame:Lerp(CFrame.lookAt(hoverPos, Vector3.new(pos.X, hoverPos.Y, pos.Z)), math.clamp(dt * 12, 0, 1))
+        skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
+    elseif mode == "Unit-Bait Hover" then
+        hum.PlatformStand = true
+        hum.AutoRotate = false
+        local unitsFolder = workspace:FindFirstChild("Units")
+        local unitSum, unitCount = Vector3.zero, 0
+        if unitsFolder then
+            for _, unit in ipairs(unitsFolder:GetChildren()) do
+                if unit:GetAttribute("Owner") == localPlayer.UserId then
+                    local up = modules.shared.getEntityPart(unit)
+                    if up then
+                        unitSum = unitSum + up.Position
+                        unitCount = unitCount + 1
+                    end
+                end
+            end
+        end
+        local anchor = unitCount > 0 and (unitSum / unitCount) or pos
+        local hoverPos = anchor + Vector3.new(0, opts.HoverHeight or 16, 0)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = root.CFrame:Lerp(CFrame.lookAt(hoverPos, Vector3.new(pos.X, hoverPos.Y, pos.Z)), math.clamp(dt * 12, 0, 1))
+        skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
     elseif mode == "Teleport Behind" then
         if hum.PlatformStand then hum.PlatformStand = false end
         hum.AutoRotate = false
@@ -2044,8 +2207,10 @@ function modules.shared.stepAvoidance(localPlayer, folder, root, hum, dt, opts, 
         end
         local tpDist = math.clamp(standoff, 5, 10)
         local tpPos = pos + runtime.tpOffsetDir * tpDist + Vector3.new(0, 0.5, 0)
+        if modules.shared.getNearestTelegraph(tpPos, 10) then
+            return
+        end
         local err = (Vector3.new(tpPos.X, 0, tpPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
-        local now = os.clock()
         if err > 3.5 and (now - (runtime.lastTp or 0)) >= 0.22 then
             runtime.lastTp = now
             root.AssemblyLinearVelocity = Vector3.zero
@@ -2082,7 +2247,7 @@ function modules.shared.attachTargetingAndAvoidanceUI(Tab, opts, LocalPlayer)
     Tab:CreateSection("Avoidance & Safe Mode")
     Tab:CreateDropdown({
         Name = "Farm Mode",
-        Options = { "Off", "Safe Kite", "Safe Orbit", "Hover Fly", "Teleport Behind" },
+        Options = { "Off", "Safe Kite", "Safe Orbit", "Hover Fly", "Teleport Behind", "Unit-Bait Hover" },
         CurrentOption = { opts.FarmMode or "Off" },
         MultipleOptions = false,
         Flag = "FarmMode",
@@ -3021,7 +3186,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.16.1"
+    local HUB_VERSION = "v2.17.0"
     local REPO_RAW_BASE = "https://raw.githubusercontent.com/toxoxox/agjb/main/"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport

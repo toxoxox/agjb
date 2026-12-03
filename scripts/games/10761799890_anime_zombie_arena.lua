@@ -73,6 +73,11 @@ return function(ctx)
         TargetPriority = "Nearest", TargetFilter = "",
         FarmMode = "Off", FarmRange = 2000, Standoff = 24, HoverHeight = 16, OrbitSpeed = 3.2,
         AutoDodge = false, SafeMode = false, SafeHpThreshold = 35, SafeRecoverHp = 75,
+        onDash = function(dir)
+            if CombatRemote then
+                CombatRemote:FireServer("Dash", dir)
+            end
+        end,
     }
     local runtime = { orbitAngle = 0, lastDodge = 0, lastJump = 0, lastTp = 0, inSafeMode = false }
 
@@ -336,60 +341,6 @@ return function(ctx)
         return hit and hit.Position or pos
     end
 
-    local function getClusterCenter(folder, maxRange, preferBoss)
-        local root = S.getCharacterRoot(LocalPlayer)
-        if not folder or not root then return nil end
-        local sum, count = Vector3.zero, 0
-        local bossPos = nil
-        for _, enemy in ipairs(folder:GetChildren()) do
-            if isArenaEnemyAlive(enemy) then
-                local part = S.getEntityPart(enemy)
-                if part and (part.Position - root.Position).Magnitude <= maxRange then
-                    if preferBoss and enemy:GetAttribute("Boss") == true then
-                        bossPos = part.Position
-                    end
-                    sum = sum + part.Position
-                    count = count + 1
-                end
-            end
-        end
-        if bossPos then return bossPos end
-        if count > 0 then return sum / count end
-        return nil
-    end
-
-    local function isTelegraphName(name)
-        local lower = string.lower(name or "")
-        return lower:find("telegraph") ~= nil
-            or lower:find("warning") ~= nil
-            or lower:find("warnglow") ~= nil
-            or lower:find("indicator") ~= nil
-            or lower:find("aoe") ~= nil
-    end
-
-    local function getNearestTelegraph(rootPos, radius)
-        local bestPos, bestDist = nil, radius
-        local ef = workspace:FindFirstChild("Enemies")
-        local roots = { ef, workspace }
-        for _, container in ipairs(roots) do
-            if container then
-                for _, obj in ipairs(container:GetChildren()) do
-                    if isTelegraphName(obj.Name) or (obj:IsA("BasePart") and obj.Color.R > 0.75 and obj.Color.G < 0.35 and obj.Color.B < 0.35 and obj.Size.X >= 4 and obj.Transparency < 0.95) then
-                        local pos = obj:IsA("BasePart") and obj.Position or (obj:IsA("Model") and obj:GetPivot().Position)
-                        if pos then
-                            local d = (Vector3.new(pos.X, rootPos.Y, pos.Z) - rootPos).Magnitude
-                            if d < bestDist then
-                                bestDist = d
-                                bestPos = pos
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return bestPos, bestDist
-    end
-
     MainTab:CreateSection("Combat")
     MainTab:CreateToggle({ Name = "Kill Aura (Fast M1 Spam)", CurrentValue = false, Flag = "ArenaKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto M1 (Target Priority)", CurrentValue = false, Flag = "ArenaAutoM1", Callback = function(v) state.AutoM1 = v end })
@@ -407,21 +358,6 @@ return function(ctx)
     MainTab:CreateToggle({ Name = "Boss Priority", CurrentValue = true, Flag = "ArenaBossPriority", Callback = function(v) state.BossPriority = v end })
     MainTab:CreateToggle({ Name = "Smart Auto Skills (Auto-Detect All 4)", CurrentValue = false, Flag = "ArenaAutoSkills", Callback = function(v) state.AutoSkills = v end })
     MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Flag = "ArenaSnipe", Callback = function(v) state.RemoteSnipe = v end })
-
-    MainTab:CreateSection("Arena Farm Mode")
-    MainTab:CreateDropdown({
-        Name = "Arena Farm Mode",
-        Options = { "Off", "Sky-Hover (Cluster)", "Sky-Orbit (Anti-Projectile)", "Unit-Bait Hover", "Ground-Kite" },
-        CurrentOption = { "Off" },
-        MultipleOptions = false,
-        Flag = "ArenaFarmMode",
-        Callback = function(opt)
-            local val = type(opt) == "table" and opt[1] or opt
-            if type(val) == "string" then config.ArenaFarmMode = val end
-        end,
-    })
-    MainTab:CreateSlider({ Name = "Sky-Farm Height", Range = { 18, 45 }, Increment = 1, CurrentValue = config.SkyHeight, Flag = "ArenaSkyHeight", Callback = function(v) config.SkyHeight = v end })
-    MainTab:CreateSlider({ Name = "Sky-Orbit Radius", Range = { 10, 40 }, Increment = 1, CurrentValue = config.SkyOrbitRadius, Flag = "ArenaSkyOrbitRadius", Callback = function(v) config.SkyOrbitRadius = v end })
     MainTab:CreateToggle({
         Name = "No Busy / CastSlow Patch",
         CurrentValue = false,
@@ -578,7 +514,7 @@ return function(ctx)
             local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
             if not runtime.inSafeMode and state.AutoSkills and CombatRemote and folder then
                 pcall(function()
-                    local isSkyMode = config.ArenaFarmMode == "Sky-Hover (Cluster)" or config.ArenaFarmMode == "Sky-Orbit (Anti-Projectile)" or config.ArenaFarmMode == "Unit-Bait Hover"
+                    local isSkyMode = avoidOpts.FarmMode == "Hover Fly" or avoidOpts.FarmMode == "Unit-Bait Hover"
                     local range = (state.RemoteSnipe or isSkyMode) and config.FarmRange or config.AttackRange
                     local _, _, dir, pos = getArenaTarget(range, state.BossPriority)
                     if not dir or not pos then
@@ -775,133 +711,14 @@ return function(ctx)
         end
     end)
 
-    local skyPad = Instance.new("Part")
-    skyPad.Name = "_ToxSkyPad"
-    skyPad.Anchored = true
-    skyPad.CanCollide = true
-    skyPad.Transparency = 1
-    skyPad.Size = Vector3.new(10, 1, 10)
-    skyPad.CFrame = CFrame.new(0, -500, 0)
-    skyPad.Parent = workspace
-
     local hbConn = RunService.Heartbeat:Connect(function(dt)
         if ctx.isUnloaded() then return end
         local root, hum = S.getCharacterRoot(LocalPlayer)
         if not root or not hum then return end
         local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
+        S.stepAvoidance(LocalPlayer, folder, root, hum, dt, avoidOpts, runtime)
 
-        local hpPct = hum.MaxHealth > 0 and (hum.Health / hum.MaxHealth) * 100 or 100
-        local isDowned = LocalPlayer:GetAttribute("Downed") == true
-        if isDowned or (avoidOpts.SafeMode and hpPct <= avoidOpts.SafeHpThreshold) then
-            runtime.inSafeMode = true
-        elseif runtime.inSafeMode and not isDowned and hpPct >= avoidOpts.SafeRecoverHp then
-            runtime.inSafeMode = false
-        end
-
-        local mode = config.ArenaFarmMode
-        local usingSky = runtime.inSafeMode or mode == "Sky-Hover (Cluster)" or mode == "Sky-Orbit (Anti-Projectile)" or mode == "Unit-Bait Hover"
-
-        if runtime.inSafeMode and folder then
-            local _, nearPart, nearDir = getArenaTarget(config.FarmRange, false)
-            local awayDir = nearDir and -nearDir or Vector3.new(0, 0, 1)
-            local anchor = nearPart and nearPart.Position or root.Position
-            local safePos = anchor + awayDir * 60 + Vector3.new(0, config.SkyHeight + 20, 0)
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.AssemblyAngularVelocity = Vector3.zero
-            root.CFrame = root.CFrame:Lerp(CFrame.lookAt(safePos, Vector3.new(anchor.X, safePos.Y, anchor.Z)), math.clamp(dt * 10, 0, 1))
-            skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
-            if CombatRemote and (os.clock() - runtime.lastDodge) > 0.65 then
-                runtime.lastDodge = os.clock()
-                CombatRemote:FireServer("Dash", awayDir)
-            end
-        elseif mode == "Sky-Hover (Cluster)" and folder then
-            local center = getClusterCenter(folder, config.FarmRange, state.BossPriority)
-            if center then
-                local skyPos = center + Vector3.new(0, config.SkyHeight, 0)
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.AssemblyAngularVelocity = Vector3.zero
-                root.CFrame = root.CFrame:Lerp(CFrame.lookAt(skyPos, Vector3.new(center.X, skyPos.Y, center.Z)), math.clamp(dt * 12, 0, 1))
-                skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
-            end
-        elseif mode == "Sky-Orbit (Anti-Projectile)" and folder then
-            local center = getClusterCenter(folder, config.FarmRange, state.BossPriority)
-            if center then
-                runtime.orbitAngle = runtime.orbitAngle + dt * (avoidOpts.OrbitSpeed or 3.2)
-                local offset = Vector3.new(math.cos(runtime.orbitAngle) * config.SkyOrbitRadius, config.SkyHeight, math.sin(runtime.orbitAngle) * config.SkyOrbitRadius)
-                local skyPos = center + offset
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.AssemblyAngularVelocity = Vector3.zero
-                root.CFrame = root.CFrame:Lerp(CFrame.lookAt(skyPos, Vector3.new(center.X, skyPos.Y, center.Z)), math.clamp(dt * 14, 0, 1))
-                skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
-            end
-        elseif mode == "Unit-Bait Hover" and folder then
-            local unitsFolder = workspace:FindFirstChild("Units")
-            local unitSum, unitCount = Vector3.zero, 0
-            if unitsFolder then
-                for _, unit in ipairs(unitsFolder:GetChildren()) do
-                    if unit:GetAttribute("Owner") == LocalPlayer.UserId then
-                        local up = S.getEntityPart(unit)
-                        if up then
-                            unitSum = unitSum + up.Position
-                            unitCount = unitCount + 1
-                        end
-                    end
-                end
-            end
-            local anchor = unitCount > 0 and (unitSum / unitCount) or getClusterCenter(folder, config.FarmRange, state.BossPriority)
-            if anchor then
-                local skyPos = anchor + Vector3.new(0, config.SkyHeight, 0)
-                root.AssemblyLinearVelocity = Vector3.zero
-                root.AssemblyAngularVelocity = Vector3.zero
-                root.CFrame = root.CFrame:Lerp(CFrame.lookAt(skyPos, Vector3.new(anchor.X, skyPos.Y, anchor.Z)), math.clamp(dt * 12, 0, 1))
-                skyPad.CFrame = CFrame.new(root.Position.X, root.Position.Y - 3.6, root.Position.Z)
-            end
-        elseif mode == "Ground-Kite" and folder then
-            skyPad.CFrame = CFrame.new(0, -500, 0)
-            local telePos, teleDist = getNearestTelegraph(root.Position, 20)
-            if telePos then
-                local away = Vector3.new(root.Position.X - telePos.X, 0, root.Position.Z - telePos.Z)
-                local evadeDir = away.Magnitude > 0.001 and away.Unit or Vector3.new(1, 0, 0)
-                hum:Move(evadeDir, false)
-                if (os.clock() - runtime.lastJump) > 0.8 then
-                    runtime.lastJump = os.clock()
-                    hum.Jump = true
-                end
-                if CombatRemote and teleDist <= 15 and (os.clock() - runtime.lastDodge) > 0.65 then
-                    runtime.lastDodge = os.clock()
-                    CombatRemote:FireServer("Dash", evadeDir)
-                end
-            else
-                local _, nearPart, nearDir, _, nearDist = getArenaTarget(config.FarmRange, state.BossPriority)
-                if nearPart and nearDir and nearDist then
-                    local standoff = avoidOpts.Standoff or 24
-                    local moveVec = Vector3.zero
-                    if nearDist < standoff - 3 then
-                        moveVec = -nearDir
-                    elseif nearDist > standoff + 5 then
-                        moveVec = nearDir
-                    else
-                        moveVec = Vector3.new(-nearDir.Z, 0, nearDir.X)
-                    end
-                    hum:Move(moveVec, false)
-                    if nearDist <= 25 and (os.clock() - runtime.lastJump) > 1.1 then
-                        runtime.lastJump = os.clock()
-                        hum.Jump = true
-                    end
-                    if CombatRemote and nearDist <= 14 and (os.clock() - runtime.lastDodge) > 0.65 then
-                        runtime.lastDodge = os.clock()
-                        CombatRemote:FireServer("Dash", -nearDir)
-                    end
-                end
-            end
-        else
-            if not usingSky then
-                skyPad.CFrame = CFrame.new(0, -500, 0)
-            end
-            S.stepAvoidance(LocalPlayer, folder, root, hum, dt, avoidOpts, runtime)
-        end
-
-        if avoidOpts.AutoDodge and CombatRemote and folder and mode ~= "Ground-Kite" and not runtime.inSafeMode then
+        if avoidOpts.AutoDodge and CombatRemote and folder and not runtime.inSafeMode then
             local _, _, dir, _, dist = S.getNearestEntity(LocalPlayer, folder, 12)
             if dir and dist and (os.clock() - runtime.lastDodge) > 0.65 then
                 runtime.lastDodge = os.clock()
@@ -922,7 +739,8 @@ return function(ctx)
         if hbConn then hbConn:Disconnect() end
         if renderConn then renderConn:Disconnect() end
         clearDrawings()
-        if skyPad and skyPad.Parent then skyPad:Destroy() end
+        local pad = workspace:FindFirstChild("_ToxSkyPad")
+        if pad then pad:Destroy() end
         local _, hum = S.getCharacterRoot(LocalPlayer)
         if hum then hum.AutoRotate = true; hum.PlatformStand = false end
     end)
