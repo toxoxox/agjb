@@ -5277,7 +5277,7 @@ do
     local RunService = cloneref(game:GetService("RunService"))
     local UserInputService = cloneref(game:GetService("UserInputService"))
 
-    local HUB_VERSION = "v2.12.0"
+    local HUB_VERSION = "v2.13.0"
     local HUB_LOADER = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/toxoxox/agjb/main/all_in_one.lua?v=" .. tostring(os.time())))()'
     local queueTp = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or queueonteleport
 
@@ -5555,6 +5555,59 @@ do
             table.clear(runtimeLogs)
             addRuntimeLog("CLEAR", "Log cleared by user")
             Rayfield:Notify({ Title = "Runtime Log", Content = "Cleared.", Duration = 2 })
+        end,
+    })
+    ToolsTab:CreateButton({
+        Name = "Dump Client & Shared Scripts (to DB)",
+        Callback = function()
+            if type(decompile) ~= "function" then
+                Rayfield:Notify({ Title = "Decompile Unavailable", Content = "Your executor does not expose decompile().", Duration = 4 })
+                return
+            end
+            if not (getgenv and getgenv().ReconDB and type(getgenv().ReconDB.Send) == "function") then
+                pcall(modules.db_bridge)
+            end
+            task.spawn(function()
+                local targets = {}
+                local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+                local clientDir = ps and (ps:FindFirstChild("Client") or ps)
+                if clientDir then
+                    for _, inst in ipairs(clientDir:GetDescendants()) do
+                        if #targets >= 50 then break end
+                        if (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) and not string.find(inst:GetFullName(), "PlayerModule") and not string.find(inst:GetFullName(), "RbxCharacterSounds") then
+                            table.insert(targets, inst)
+                        end
+                    end
+                end
+                local sharedDir = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage
+                if sharedDir then
+                    local iter = (sharedDir == ReplicatedStorage) and sharedDir:GetChildren() or sharedDir:GetDescendants()
+                    for _, inst in ipairs(iter) do
+                        if #targets >= 50 then break end
+                        if inst:IsA("ModuleScript") then
+                            table.insert(targets, inst)
+                        end
+                    end
+                end
+
+                Rayfield:Notify({ Title = "Dumping Scripts", Content = string.format("Decompiling %d scripts to ReconDB...", #targets), Duration = 3 })
+                local pushed, failed = 0, 0
+                for _, inst in ipairs(targets) do
+                    if unloaded then break end
+                    local ok, src = pcall(decompile, inst)
+                    if ok and type(src) == "string" and #src > 0 then
+                        if getgenv and getgenv().ReconDB and type(getgenv().ReconDB.Send) == "function" then
+                            pcall(getgenv().ReconDB.Send, "decompile", inst:GetFullName(), src)
+                        end
+                        pushed += 1
+                    else
+                        failed += 1
+                    end
+                    task.wait(0.05)
+                end
+                addRuntimeLog("DECOMPILE", string.format("Dumped %d scripts to ReconDB (%d failed)", pushed, failed))
+                Rayfield:Notify({ Title = "Dump Complete", Content = string.format("Dumped %d scripts to ReconDB (%d failed).", pushed, failed), Duration = 4 })
+            end)
         end,
     })
 
