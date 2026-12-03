@@ -62,8 +62,8 @@ return function(ctx)
         },
     }
     local config = {
-        AttackRange = 60, FarmRange = 2000, M1Delay = 0.08,
-        KillAuraDelay = 0.06, AbilityDelay = 0.45, UpgradeDelay = 1.2,
+        AttackRange = 60, FarmRange = 2000, M1Delay = 0.025,
+        KillAuraDelay = 0.025, AbilityDelay = 0.45, UpgradeDelay = 1.2,
         ArenaFarmMode = "Off", SkyHeight = 26, SkyOrbitRadius = 22,
         UnitRetreatHp = 40, UnitReturnHp = 85,
         UpgradePreset = "DPS / Farm",
@@ -391,13 +391,26 @@ return function(ctx)
     end
 
     MainTab:CreateSection("Combat")
-    MainTab:CreateToggle({ Name = "Kill Aura (Multi-Target M1)", CurrentValue = false, Flag = "ArenaKillAura", Callback = function(v) state.KillAura = v end })
+    MainTab:CreateToggle({ Name = "Kill Aura (Fast M1 Spam)", CurrentValue = false, Flag = "ArenaKillAura", Callback = function(v) state.KillAura = v end })
     MainTab:CreateToggle({ Name = "Auto M1 (Target Priority)", CurrentValue = false, Flag = "ArenaAutoM1", Callback = function(v) state.AutoM1 = v end })
+    MainTab:CreateSlider({
+        Name = "M1 Spam Delay (ms)",
+        Range = { 10, 100 },
+        Increment = 5,
+        CurrentValue = 25,
+        Flag = "ArenaM1DelayMs",
+        Callback = function(v)
+            config.KillAuraDelay = v / 1000
+            config.M1Delay = v / 1000
+        end,
+    })
     MainTab:CreateToggle({ Name = "Boss Priority", CurrentValue = true, Flag = "ArenaBossPriority", Callback = function(v) state.BossPriority = v end })
     MainTab:CreateToggle({ Name = "Smart Auto Skills (Auto-Detect All 4)", CurrentValue = false, Flag = "ArenaAutoSkills", Callback = function(v) state.AutoSkills = v end })
     MainTab:CreateToggle({ Name = "Remote Snipe (Any Range Abilities)", CurrentValue = false, Flag = "ArenaSnipe", Callback = function(v) state.RemoteSnipe = v end })
+
+    MainTab:CreateSection("Arena Farm Mode")
     MainTab:CreateDropdown({
-        Name = "Farm Mode",
+        Name = "Arena Farm Mode",
         Options = { "Off", "Sky-Hover (Cluster)", "Sky-Orbit (Anti-Projectile)", "Unit-Bait Hover", "Ground-Kite" },
         CurrentOption = { "Off" },
         MultipleOptions = false,
@@ -522,14 +535,23 @@ return function(ctx)
                 pcall(function()
                     local root = S.getCharacterRoot(LocalPlayer)
                     if not root then return end
+                    local prioEnemy, _, prioDir = getArenaTarget(config.FarmRange, state.BossPriority)
+                    if prioDir then
+                        CombatRemote:FireServer("M1", prioDir)
+                    end
+                    local extra = 0
                     for _, enemy in ipairs(folder:GetChildren()) do
-                        if isArenaEnemyAlive(enemy) then
+                        if enemy ~= prioEnemy and isArenaEnemyAlive(enemy) then
                             local part = S.getEntityPart(enemy)
-                            if part and (part.Position - root.Position).Magnitude <= config.AttackRange then
+                            if part then
                                 local delta = part.Position - root.Position
                                 local flat = Vector3.new(delta.X, 0, delta.Z)
-                                local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
-                                CombatRemote:FireServer("M1", dir)
+                                if flat.Magnitude <= config.AttackRange then
+                                    local dir = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
+                                    CombatRemote:FireServer("M1", dir)
+                                    extra = extra + 1
+                                    if extra >= 3 then break end
+                                end
                             end
                         end
                     end
@@ -556,7 +578,8 @@ return function(ctx)
             local folder = workspace:FindFirstChild("Enemies") or EnemiesFolder
             if not runtime.inSafeMode and state.AutoSkills and CombatRemote and folder then
                 pcall(function()
-                    local range = state.RemoteSnipe and config.FarmRange or config.AttackRange
+                    local isSkyMode = config.ArenaFarmMode == "Sky-Hover (Cluster)" or config.ArenaFarmMode == "Sky-Orbit (Anti-Projectile)" or config.ArenaFarmMode == "Unit-Bait Hover"
+                    local range = (state.RemoteSnipe or isSkyMode) and config.FarmRange or config.AttackRange
                     local _, _, dir, pos = getArenaTarget(range, state.BossPriority)
                     if not dir or not pos then
                         local _, _, cDir, cPos = S.getBestClusterTarget(LocalPlayer, folder, range)
