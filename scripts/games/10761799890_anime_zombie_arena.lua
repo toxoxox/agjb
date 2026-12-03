@@ -401,6 +401,35 @@ return function(ctx)
             end
         end,
     })
+    MainTab:CreateButton({
+        Name = "Probe Showcase & ReviveAction (Clipboard)",
+        Callback = function()
+            local lines = { "=== Showcase & ReviveAction Probe ===" }
+            local showcaseRemote = Remotes and Remotes:FindFirstChild("Showcase")
+            local reviveRemote = Remotes and Remotes:FindFirstChild("ReviveAction")
+            local function probe(label, fn)
+                local ok, r1, r2 = pcall(fn)
+                local msg = string.format("%s -> ok=%s | r1=%s | r2=%s", label, tostring(ok), S.dumpValue(r1, 0, {}), S.dumpValue(r2, 0, {}))
+                table.insert(lines, msg)
+                if ctx.log then ctx.log("PROBE", msg) end
+            end
+            if showcaseRemote then
+                probe('Showcase("Begin")', function() return showcaseRemote:InvokeServer("Begin") end)
+                probe('Showcase("Class", "ShadowMonarch")', function() return showcaseRemote:InvokeServer("Class", "ShadowMonarch") end)
+                probe('Showcase("End")', function() return showcaseRemote:InvokeServer("End") end)
+            else
+                table.insert(lines, "Showcase remote not found")
+            end
+            if reviveRemote then
+                probe('ReviveAction("Revive")', function() return reviveRemote:InvokeServer("Revive") end)
+            else
+                table.insert(lines, "ReviveAction remote not found")
+            end
+            local report = table.concat(lines, "\n")
+            setclipboard(report)
+            Rayfield:Notify({ Title = "Probe Complete", Content = "Results copied to clipboard.", Duration = 3 })
+        end,
+    })
 
     PlayerTab:CreateSection("Visuals")
     local overlayEnabled = false
